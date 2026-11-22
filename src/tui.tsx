@@ -12,7 +12,6 @@ export default Plugin.define({
   setup(context) {
     const [usage, setUsage] = createSignal<GoUsage>()
     const [status, setStatus] = createSignal("Loading usage…")
-    const [updated, setUpdated] = createSignal(0)
     let controller: AbortController | undefined
     let savedKey: string | undefined
     let disposed = false
@@ -35,7 +34,7 @@ export default Plugin.define({
           if (key) {
             savedKey = key
             const value = await readGoKeyUsage(key, controller.signal)
-            if (!disposed) { setUsage(value); setStatus(""); setUpdated(Date.now()) }
+            if (!disposed) { setUsage(value); setStatus("") }
             return
           }
         } finally { clearTimeout(deadline); controller = undefined }
@@ -51,7 +50,6 @@ export default Plugin.define({
         } else {
           setUsage(info.go)
           setStatus("")
-          setUpdated(Date.now())
         }
       } catch {
         if (!disposed) setStatus(usage() ? "Refresh failed · showing last reading" : "Usage unavailable · retrying")
@@ -89,7 +87,6 @@ export default Plugin.define({
           { label: "Monthly", key: "monthly" as const },
         ]}>{(item) => <MeterRow label={item.label} meter={value()[item.key]} />}</For>}</Show>
         <Show when={status()}><text fg={context.theme.text.muted}>{status()}</text></Show>
-        <Show when={updated()}><text fg={context.theme.text.muted}>Model breakdown: unavailable</text></Show>
       </box>,
     })
     const unregisterHome = context.ui.slot({

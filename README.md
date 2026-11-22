@@ -20,7 +20,7 @@ Connect to **OpenCode Go** using `/connect`. The plugin reads the active saved G
 
 The percentages come from OpenCode's usage service, not from a token or price estimate. Go uses a shared allowance across models, with model- and plan-dependent consumption rates. The plugin polls every 30 seconds and coalesces refreshes after agent executions, with a minimum interval for event-triggered requests. It retains the last reading and marks it stale if a refresh fails. Requests do not run inference. Timers, event listeners and the direct-key request are cleaned up on unload.
 
-OpenCode's usage-limits API does **not** provide Go allowance usage by model. The sidebar says the breakdown is unavailable rather than treating the Console's per-model dollar spend as a percentage of the shared allowance. This means historical per-model percentages cannot currently be reported accurately by this plugin. The Console Activity page remains available for per-model dollar and token totals; those are not Go allowance percentages. The service is experimental and can change.
+OpenCode's usage-limits API does **not** provide Go allowance usage by model. The plugin does not treat the Console's per-model dollar spend as a percentage of the shared allowance. This means per-model percentages cannot currently be reported accurately by this plugin. The Console Activity page remains available for per-model dollar and token totals; those are not Go allowance percentages. The service is experimental and can change.
 
 ## Development
 
