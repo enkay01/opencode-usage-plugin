@@ -298,11 +298,6 @@ module.exports = plugin.defineWindow((ctx) => {
     return null;
   }
 
-  function headerText() {
-    if (workspace && workspace.name) return workspace.name + " · shared Go allowance";
-    return "Allowance remaining across models";
-  }
-
   function ringBox(item, size, strokeWidth) {
     const fontSize = size >= 52 ? 13 : size >= 40 ? 11.5 : 10;
     const lineHeight = size >= 52 ? 16 : size >= 40 ? 14 : 12;
@@ -330,26 +325,6 @@ module.exports = plugin.defineWindow((ctx) => {
         color: item.tone,
         tabular: true,
         noWrap: true,
-      }),
-    ]);
-  }
-
-  function metricColumn(item, opts) {
-    return ui.col({ key: "gou.metric." + item.key, align: "center", gap: 5, grow: 1, shrink: true, minW: 0 }, [
-      ringBox(item, opts.ringSize, opts.stroke),
-      ui.text(item.label, {
-        key: "gou.metric." + item.key + ".label",
-        size: opts.labelSize,
-        weight: "medium",
-        color: "text-base",
-        noWrap: true,
-      }),
-      ui.text(item.limited ? "Rate-limited" : opts.resetText(item), {
-        key: "gou.metric." + item.key + ".reset",
-        size: opts.resetSize,
-        color: item.limited ? "status-danger" : "text-weaker",
-        noWrap: true,
-        help: "Resets " + new Date(usage[item.key].resetsAt).toLocaleString(),
       }),
     ]);
   }
@@ -386,49 +361,39 @@ module.exports = plugin.defineWindow((ctx) => {
     return badge ? ui.badge({ key, text: badge.text, variant: badge.variant }) : null;
   }
 
-  // Sidebar footer: the single persistent meter, shown on Home and in sessions.
-  function renderSidebar() {
-    const badge = statusBadge();
+  // Session header: compact rings that open the breakdown panel.
+  function renderHeader() {
     const items = summary();
-    const rows = [
-      ui.row({ key: "gou.sb.head", gap: 7, align: "center", w: "full" }, [
-        ui.icon("window-analytics", { key: "gou.sb.icon", size: 14, color: "icon-weak" }),
-        ui.text("Go usage", { key: "gou.sb.title", size: 12, weight: "semibold", color: "text-strong", grow: 1, truncate: true }),
-        badgeNode("gou.sb.badge", badge),
-        refreshButton("gou.sb.refresh"),
-      ].filter(Boolean)),
-    ];
-    if (items.length) {
-      rows.push(
-        ui.row({ key: "gou.sb.rings", gap: 4, align: "start", justify: "between", w: "full", pt: 2 }, items.map((item) =>
-          metricColumn(item, { ringSize: 46, stroke: 3.5, labelSize: 10.5, resetSize: 9.5, resetText: (it) => it.shortReset })
-        )),
-      );
-      if (stale) rows.push(ui.text(statusText, { key: "gou.sb.stale", size: 10, color: "status-warning", wrap: true }));
-    } else {
-      rows.push(statusLine("gou.sb.status"));
-    }
-    return ui.col({ key: "gou.sb.wrap", w: "full", pad: 8 }, [
-      ui.frame(
-        {
-          key: "gou.sb.card",
-          direction: "col",
-          w: "full",
-          pad: 12,
-          gap: 10,
-          radius: 12,
-          fill: "surface-1",
-          border: "border-weak",
-          borderWidth: 1,
-          role: "button",
-          focusable: true,
-          cursor: "pointer",
-          label: "Open Go usage breakdown",
-          help: "Open Go usage breakdown",
-          hover: "surface-hover",
-          onPress: openBreakdown,
-        },
-        rows,
+    if (!items.length) return null;
+    const staleNote = stale ? " · stale reading" : "";
+    return ui.row({
+      key: "gou.header",
+      gap: 9,
+      align: "center",
+      mr: 4,
+      role: "button",
+      focusable: true,
+      cursor: "pointer",
+      label: "Open Go usage breakdown",
+      help: "Open Go usage breakdown",
+      onPress: openBreakdown,
+    }, [
+      ui.text("Go", { key: "gou.header.label", size: 10.5, weight: "semibold", color: "text-weaker", tracking: 0.4, noWrap: true }),
+      ...items.map((item) =>
+        ui.row({ key: "gou.header." + item.key, gap: 4, align: "center" }, [
+          ui.progressCircle({
+            key: "gou.header." + item.key + ".ring",
+            percentage: item.left,
+            appearance: "compact",
+            size: 16,
+            strokeWidth: 2,
+            track: "surface-3",
+            progress: item.tone,
+            label: item.help + staleNote,
+            help: item.help + staleNote,
+          }),
+          ui.text(item.short, { key: "gou.header." + item.key + ".short", size: 10.5, color: "text-weak", noWrap: true }),
+        ])
       ),
     ]);
   }
@@ -438,18 +403,13 @@ module.exports = plugin.defineWindow((ctx) => {
   function renderBreakdown() {
     const badge = statusBadge();
     const items = summary();
-    const header = ui.row({ key: "gou.panel.head", gap: 10, align: "center", w: "full" }, [
-      ui.col({ key: "gou.panel.titles", gap: 2, grow: 1, shrink: true }, [
-        ui.text("Go usage", { key: "gou.panel.title", size: 16, weight: "semibold", color: "text-strong", noWrap: true }),
-        ui.text("Remaining OpenCode Go allowance", { key: "gou.panel.sub", size: 11.5, color: "text-weak", truncate: true }),
-      ]),
-      badgeNode("gou.panel.badge", badge),
-      refreshButton("gou.panel.refresh"),
-    ].filter(Boolean));
 
     if (!items.length) {
       return ui.col({ key: "gou.panel", w: "full", h: "full", pad: 16, gap: 14, fill: "bg-base", scrollY: true }, [
-        header,
+        ui.row({ key: "gou.panel.statehead", gap: 8, align: "center", justify: "end", w: "full" }, [
+          badgeNode("gou.panel.badge", badge),
+          refreshButton("gou.panel.refresh"),
+        ].filter(Boolean)),
         ui.frame({ key: "gou.panel.state", direction: "col", w: "full", pad: 14, gap: 10, radius: 12, fill: "surface-1", border: "border-weak", borderWidth: 1 }, [
           statusLine("gou.panel.status"),
         ]),
@@ -469,12 +429,10 @@ module.exports = plugin.defineWindow((ctx) => {
           ui.text(constrained.left + "% left", { key: "gou.panel.hero.pct", size: 20, weight: "semibold", color: "text-strong", tabular: true, noWrap: true }),
           ui.text(constrained.label + " window · " + constrained.reset, { key: "gou.panel.hero.sub", size: 11.5, color: "text-weak", truncate: true }),
         ]),
-      ]),
+        badgeNode("gou.panel.badge", badge),
+        refreshButton("gou.panel.refresh"),
+      ].filter(Boolean)),
       ui.progressBar({ key: "gou.panel.bar", value: constrained.left, max: 100, tone: toneName(constrained.tone), height: 6, label: constrained.help }),
-      ui.text(
-        "Lowest remaining window. Go allowance is shared across all models.",
-        { key: "gou.panel.caption", size: 11.5, color: "text-weak", wrap: true, lineHeight: 16 },
-      ),
     ]);
 
     const listRows = [];
@@ -512,11 +470,7 @@ module.exports = plugin.defineWindow((ctx) => {
       ]),
     ]);
 
-    const metaParts = [];
-    if (workspace && workspace.name) metaParts.push("Workspace " + workspace.name);
-    metaParts.push(stale ? statusText : "Refreshes every 30s and after turns");
     return ui.col({ key: "gou.panel", w: "full", h: "full", pad: 16, gap: 14, fill: "bg-base", scrollY: true }, [
-      header,
       summaryBlock,
       ui.col({ key: "gou.panel.windows", w: "full", gap: 8 }, [
         ui.text("Allowance windows", { key: "gou.panel.windows.title", size: 12, color: "text-weak", weight: "medium" }),
@@ -536,7 +490,6 @@ module.exports = plugin.defineWindow((ctx) => {
         ),
       ]),
       legend,
-      ui.text(metaParts.join(" · "), { key: "gou.panel.meta", size: 11, color: "text-weaker", wrap: true }),
     ]);
   }
 
@@ -566,15 +519,15 @@ module.exports = plugin.defineWindow((ctx) => {
   try {
     if (typeof ctx.AddSlot === "function") {
       ctx.AddSlot({
-        id: "go-usage-sidebar",
-        at: "sidebar.footer",
+        id: "go-usage-header",
+        at: "session.header",
         order: 20,
         render: (view, props) =>
-          memo(view, "go-usage-sidebar", versionOf(props), () => {
+          memo(view, "go-usage-header", versionOf(props), () => {
             try {
-              return renderSidebar();
+              return renderHeader();
             } catch (e) {
-              warn("sidebar", e);
+              warn("header", e);
               return null;
             }
           }),
