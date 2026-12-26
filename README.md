@@ -2,7 +2,7 @@
 
 A small OpenCode plugin showing the remaining 5-hour, weekly and monthly Go allowance. It has a TUI part and an OpenCode desktop (Rune) GUI part.
 
-- **Desktop (Rune):** three themed progress rings in the sidebar (on Home and in sessions), plus a **Go usage** breakdown panel with per-window used/remaining bars and reset times. Rings and bars are green above 50% left, amber from 21% to 50%, and red at 20% or less (or while rate-limited). The sidebar card opens the breakdown panel, and there is one meter per screen. The model picker header also receives the Go usage meter through the host API.
+- **Desktop (Rune):** three themed progress rings in the session header, plus a **Go usage** breakdown panel with per-window used/remaining bars and reset times. Rings and bars are green above 50% left, amber from 21% to 50%, and red at 20% or less (or while rate-limited). The header meter opens the breakdown panel, and there is one meter per screen. The model picker header also receives the Go usage meter through the host API.
 - **TUI:** the home footer shows a compact view; the session sidebar shows reset times and status.
 
 Each circle is a coarse visual indicator; the number is the authoritative percentage left.

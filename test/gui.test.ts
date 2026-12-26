@@ -290,7 +290,7 @@ describe("Rune desktop plugin", () => {
     expect(pkg.exports["./tui"]).toBe("./src/tui.tsx");
   });
 
-  test("renders one themed sidebar meter and a breakdown panel from live limits", async () => {
+  test("renders compact header rings and a terse breakdown panel from live limits", async () => {
     const host = loadGui({ responses: [{ ok: true, status: 200, json: readyFixture }] });
     await flush();
     expect(host.valid()).toEqual([]);
@@ -298,54 +298,54 @@ describe("Rune desktop plugin", () => {
     expect(host.requests[0].method).toBe("GET");
     expect(host.requests[0].url).toContain("/api/experimental/usage/limits?location%5Bdirectory%5D=%2Fworkspace%2Fdemo");
     expect(host.publishedGo.at(-1)).toEqual(readyFixture.data.go);
-    // One persistent meter in the sidebar (shown on Home and in sessions); no duplicate slots.
-    expect(host.slots.map((s) => s.at).sort()).toEqual(["sidebar.footer"]);
+    // The header is the only meter; no sidebar or home card duplicates it.
+    expect(host.slots.map((s) => s.at)).toEqual(["session.header"]);
     expect(host.panels.map((p) => p.id)).toEqual(["breakdown"]);
     expect(host.commands.map((c) => c.id).sort()).toEqual(["breakdown", "refresh"]);
 
-    for (const slot of ["sidebar.footer"]) {
-      const root = host.render(slot);
-      const cs = circles(root);
-      expect(cs.length).toBe(3);
-      expect(cs.map((c) => c.props.percentage)).toEqual([54, 24, 62]);
-      expect(cs.map((c) => c.props.progress)).toEqual(["status-success", "status-warning", "status-success"]);
-      expect(cs.every((c) => c.props.appearance === "indicator")).toBe(true);
-      expect(cs.every((c) => typeof c.props.help === "string" && c.props.help.length > 0)).toBe(true);
-      const tx = texts(root).join(" | ");
-      expect(tx).toContain("54%");
-      expect(tx).toContain("24%");
-      expect(tx).toContain("62%");
-      expect(tx).toContain("5-hour");
-      expect(tx).toContain("Weekly");
-      expect(tx).toContain("Monthly");
-      // Normal state has no Live badge; badges only mark exceptions.
-      expect(tx).not.toContain("Live");
-    }
-    const home = host.render("sidebar.footer");
-    expect(texts(home).join(" | ")).toContain("Go usage");
-    const pctNode = allNodes(home).find((n) => n.type === "text" && n.content === "54%");
-    expect(pctNode && pctNode.props.textAlign).toBe("center");
-    expect(pctNode && pctNode.props.pin).toBeTruthy();
+    const header = host.render("session.header");
+    const cs = circles(header);
+    expect(cs.length).toBe(3);
+    expect(cs.map((c) => c.props.percentage)).toEqual([54, 24, 62]);
+    expect(cs.map((c) => c.props.progress)).toEqual(["status-success", "status-warning", "status-success"]);
+    expect(cs.every((c) => c.props.appearance === "compact" && c.props.size === 16)).toBe(true);
+    expect(cs.every((c) => typeof c.props.help === "string" && c.props.help.includes("resets"))).toBe(true);
+    const ht = texts(header).join(" | ");
+    expect(ht).toContain("Go");
+    expect(ht).toContain("5h");
+    expect(ht).toContain("Wk");
+    expect(ht).toContain("Mo");
+    expect(ht).not.toContain("Live");
+
+    const headerNode = allNodes(header).find((n) => n.props.key === "gou.header");
+    expect(headerNode && typeof headerNode.props.onPress).toBe("function");
+    headerNode!.props.onPress();
+    expect(host.openedPanels.at(-1)).toBe("breakdown");
 
     const panel = host.renderPanel();
     const pt = texts(panel).join(" | ");
-    expect(pt).toContain("Go usage");
-    expect(pt).toContain("Allowance windows");
     expect(pt).toContain("24% left");
     expect(pt).toContain("54% left");
     expect(pt).toContain("62% left");
     expect(pt).toContain("46% used");
     expect(pt).toContain("76% used");
     expect(pt).toContain("38% used");
+    expect(pt).toContain("Allowance windows");
+    expect(pt).toContain("50%+ left");
+    expect(pt).toContain("21–50% left");
+    expect(pt).toContain("20% or less");
+    // Redundant copy has been removed from the detail panel.
+    expect(pt).not.toContain("shared across all models");
+    expect(pt).not.toContain("Lowest remaining window");
+    expect(pt).not.toContain("Remaining OpenCode Go allowance");
+    expect(pt).not.toContain("Workspace");
+    expect(pt).not.toContain("Refreshes every");
+    expect(pt).not.toContain("Refresh failed");
     const bars = allNodes(panel).filter((n) => n.type === "progressBar");
     expect(bars.length).toBe(4);
     expect(bars.map((b) => b.props.value)).toEqual([24, 54, 24, 62]);
     expect(bars.map((b) => b.props.tone)).toEqual(["warning", "success", "warning", "success"]);
     host.commands.find((c) => c.id === "breakdown").run();
-    expect(host.openedPanels.at(-1)).toBe("breakdown");
-    const card = allNodes(home).find((n) => n.props.key === "gou.sb.card");
-    expect(card && typeof card.props.onPress).toBe("function");
-    card!.props.onPress();
     expect(host.openedPanels.at(-1)).toBe("breakdown");
     expect(host.valid()).toEqual([]);
   });
@@ -362,31 +362,33 @@ describe("Rune desktop plugin", () => {
     host.commands.find((c) => c.id === "refresh").run();
     await flush();
     expect(host.requests.length).toBe(2);
-    expect(texts(host.render("sidebar.footer")).join(" | ")).toContain("Stale");
-    expect(texts(host.render("sidebar.footer")).join(" | ")).toContain("Refresh failed · showing last reading");
-    expect(circles(host.render("sidebar.footer")).map((c) => c.props.percentage)).toEqual([54, 24, 62]);
-    expect(host.renderPanel()).toBeTruthy();
+    const header = host.render("session.header");
+    expect(circles(header).map((c) => c.props.percentage)).toEqual([54, 24, 62]);
+    expect(circles(header).every((c) => String(c.props.help).includes("stale reading"))).toBe(true);
+    expect(texts(host.renderPanel()).join(" | ")).toContain("Stale");
     expect(host.valid()).toEqual([]);
   });
 
   test("signed-out, no-go and offline states are explicit", async () => {
     const signedOut = loadGui({ responses: [{ ok: true, status: 200, json: { location: {}, data: null } }] });
     await flush();
-    expect(texts(signedOut.render("sidebar.footer")).join(" | ")).toContain("Connect OpenCode Go or Console with /connect");
-    expect(signedOut.publishedGo.at(-1)).toBeNull();
+    expect(signedOut.render("session.header")).toBeNull();
     expect(texts(signedOut.renderPanel()).join(" | ")).toContain("Connect OpenCode Go or Console with /connect");
+    expect(signedOut.publishedGo.at(-1)).toBeNull();
     expect(signedOut.valid()).toEqual([]);
 
     const noGo = loadGui({
       responses: [{ ok: true, status: 200, json: { data: { workspace: { id: "w", name: "Default", usageURL: "x" }, budgets: [] } } }],
     });
     await flush();
-    expect(texts(noGo.render("sidebar.footer")).join(" | ")).toContain("No Go subscription for this workspace");
+    expect(noGo.render("session.header")).toBeNull();
+    expect(texts(noGo.renderPanel()).join(" | ")).toContain("No Go subscription for this workspace");
     expect(noGo.valid()).toEqual([]);
 
     const offline = loadGui({ live: false });
     await flush();
-    expect(texts(offline.render("sidebar.footer")).join(" | ")).toContain("unavailable on this offline window");
+    expect(offline.render("session.header")).toBeNull();
+    expect(texts(offline.renderPanel()).join(" | ")).toContain("unavailable on this offline window");
     expect(offline.valid()).toEqual([]);
   });
 
@@ -395,9 +397,8 @@ describe("Rune desktop plugin", () => {
     fixture.data.go.weekly.limited = true;
     const host = loadGui({ responses: [{ ok: true, status: 200, json: fixture }] });
     await flush();
-    const cs = circles(host.render("sidebar.footer"));
+    const cs = circles(host.render("session.header"));
     expect(cs[1].props.progress).toBe("status-danger");
-    expect(texts(host.render("sidebar.footer")).join(" | ")).toContain("Rate-limited");
     expect(texts(host.renderPanel()).join(" | ")).toContain("Rate-limited");
     expect(host.valid()).toEqual([]);
   });
