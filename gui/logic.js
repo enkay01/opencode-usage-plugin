@@ -1,5 +1,7 @@
 "use strict";
 
+const V = require("./vercel-usage.cjs");
+
 // Pure helpers shared by the Rune desktop plugin and its tests.
 // No host APIs are used here.
 
@@ -108,6 +110,7 @@ function windowSummary(item, meter, now = Date.now()) {
   };
 }
 
+
 module.exports = {
   WINDOWS,
   clampPercent,
@@ -119,4 +122,8 @@ module.exports = {
   parseMeter,
   parseLimits,
   windowSummary,
+  parseAmount: V.parseAmount,
+  parseVercelCredits: V.parseVercelCredits,
+  formatUsd: V.formatUsd,
+  vercelSummary: V.vercelSummary,
 };
