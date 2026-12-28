@@ -297,14 +297,14 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
 
-  async function refreshVercel(force) {
+  async function refreshVercel() {
     if (disposed) return;
     if (vercelInFlight) {
       vercelPending = true;
       return;
     }
     const now = Date.now();
-    if (!force && now - vercelLastRequest < MIN_REQUEST_GAP_MS) return;
+    if (now - vercelLastRequest < MIN_REQUEST_GAP_MS) return;
     vercelInFlight = true;
     vercelLastRequest = now;
     try {
@@ -371,7 +371,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const delay = Math.max(EVENT_DELAY_MS, vercelLastRequest + MIN_REQUEST_GAP_MS - Date.now());
     vercelScheduled = later(delay / 1000, () => {
       vercelScheduled = null;
-      if (!disposed) spawn(() => refreshVercel(true));
+      if (!disposed) spawn(() => refreshVercel());
     });
   }
 
@@ -383,7 +383,7 @@ module.exports = plugin.defineWindow((ctx) => {
       try {
         changed.Fire();
       } catch (e) {}
-      spawn(() => refreshVercel(true));
+      spawn(() => refreshVercel());
       pollVercel();
     });
   }
@@ -461,7 +461,7 @@ module.exports = plugin.defineWindow((ctx) => {
       changed.Fire();
     } catch (e) {}
     spawn(() => refresh(true));
-    spawn(() => refreshVercel(true));
+    spawn(() => refreshVercel());
   }
 
   const summary = () => {
@@ -536,11 +536,11 @@ module.exports = plugin.defineWindow((ctx) => {
     return ui.iconButton({
       key,
       icon: "refresh",
-      label: "Refresh usage",
+      label: "Refresh Go usage",
       size: "small",
       variant: "ghost",
       color: "icon-weak",
-      help: "Refresh usage",
+      help: "Refresh Go usage",
       onPress: triggerRefresh,
     });
   }
@@ -630,8 +630,9 @@ module.exports = plugin.defineWindow((ctx) => {
             : null,
           ui.row({ key: "gou.vercel.row." + item.key + ".bottom", gap: 8, align: "center", w: "full" }, [
             ui.text(item.reset, { key: "gou.vercel.row." + item.key + ".reset", size: 11, color: "text-weaker", grow: 1, noWrap: true }),
+            item.usedPct != null ? ui.text(item.usedPct + "% used", { key: "gou.vercel.row." + item.key + ".used", size: 11, color: "text-weaker", tabular: true, noWrap: true }) : null,
             ui.text(item.amount, { key: "gou.vercel.row." + item.key + ".amount", size: 11, color: "text-weaker", tabular: true, mono: true, noWrap: true }),
-          ]),
+          ].filter(Boolean)),
         ].filter(Boolean)),
       );
     });
@@ -702,7 +703,6 @@ module.exports = plugin.defineWindow((ctx) => {
       if (other) {
         children.push(ui.divider({ key: "gou.other.divider", color: "border-weak" }));
         children.push(other);
-        if (vercelUsage) children.push(thresholdLegend());
       }
       return ui.col({ key: "gou.panel", w: "full", h: "full", pad: 16, gap: 14, fill: "bg-base", scrollY: true }, children);
     }
@@ -767,12 +767,12 @@ module.exports = plugin.defineWindow((ctx) => {
           listRows,
         ),
       ]),
-      legend,
     ];
     if (other) {
       children.push(ui.divider({ key: "gou.other.divider", color: "border-weak" }));
       children.push(other);
     }
+    children.push(legend);
     return ui.col({ key: "gou.panel", w: "full", h: "full", pad: 16, gap: 14, fill: "bg-base", scrollY: true }, children);
   }
 
@@ -861,5 +861,5 @@ module.exports = plugin.defineWindow((ctx) => {
   poll();
   spawn(() => refresh(true));
   pollVercel();
-  spawn(() => refreshVercel(true));
+  spawn(() => refreshVercel());
 });

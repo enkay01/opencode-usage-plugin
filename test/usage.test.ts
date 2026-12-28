@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { circle, remaining, resetIn } from "../src/format"
 import { readGoKeyUsage } from "../src/go-api"
-import { parseVercelCredits, readVercelCredits, resolveVercelKey, VercelHttpError } from "../src/vercel-api"
+import { parseVercelCredits, readVercelCredits, resolveVercelKey, vercelSummary, VercelHttpError } from "../src/vercel-api"
 
 const vercelCredits = {
   balance: "-0.0827036",
@@ -45,6 +45,8 @@ describe("Vercel Token Pass meter", () => {
     expect(ready.usage.plan).toBe("Token Pass")
     expect(ready.usage.monthly.left).toBe(63)
     expect(ready.usage.window?.left).toBe(99)
+    const summary = vercelSummary(ready.usage, Date.parse("2026-12-28T15:00:00.000Z"))
+    expect(summary.rows.map((row) => row.usedPct)).toEqual([1, 37])
     const plus = parseVercelCredits({ token_pass: { granted: "20", remaining: "10", resets_at: "2027-01-18T08:00:00.000Z", window: null } })
     expect(plus.kind).toBe("ready")
     if (plus.kind === "ready") {

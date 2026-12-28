@@ -75,9 +75,11 @@ export default Plugin.define({
     }
     async function refreshVercel() {
       if (disposed) return
+      const now = Date.now()
+      if (now - vercelLastRequest < 10_000) return
       if (vercelInFlight) { vercelPending = true; return }
       vercelInFlight = true
-      vercelLastRequest = Date.now()
+      vercelLastRequest = now
       try {
         vercelController = new AbortController()
         const deadline = setTimeout(() => vercelController?.abort(), 15_000)
@@ -185,7 +187,7 @@ export default Plugin.define({
                     <For each={summary().rows}>{(row) => (
                       <box marginBottom={1}>
                         <text fg={vercelRowColor(row)}>{circle(row.left ?? 0)} {row.label}  {row.left != null ? row.left.toFixed(0) + "% left" : row.amount}</text>
-                        <text fg={context.theme.text.muted}>  {row.resetAt != null ? resetIn(row.resetAt) : "no active window"}{row.left != null ? "  " + row.amount : ""}</text>
+                        <text fg={context.theme.text.muted}>  {row.reset}{row.usedPct != null ? "  " + row.usedPct + "% used" : ""}{row.left != null ? "  " + row.amount : ""}</text>
                       </box>
                     )}</For>
                     <Show when={vercelStatus()}><text fg={context.theme.text.muted}>{vercelStatus()}</text></Show>

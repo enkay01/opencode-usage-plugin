@@ -141,6 +141,18 @@ async function flush() {
   for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
 }
 
+async function refreshWithGap(host: any) {
+  const realNow = Date.now;
+  const start = realNow();
+  Date.now = () => start + 11_000;
+  try {
+    host.commands.find((c: any) => c.id === "refresh")!.run();
+    await flush();
+  } finally {
+    Date.now = realNow;
+  }
+}
+
 type FakeHttpResponse = { ok?: boolean; status?: number; json?: any; text?: string; error?: string } | Error;
 
 function loadGui(options: {
@@ -408,6 +420,22 @@ describe("GUI logic", () => {
     const sum = logic.vercelSummary(out.usage, Date.parse("2026-12-28T15:00:00.000Z"));
     expect(sum.binding.limited).toBe(true);
     expect(sum.binding.tone).toBe("status-danger");
+    const monthlyOnly = logic.parseVercelCredits({
+      token_pass: {
+        granted: "5",
+        remaining: "0",
+        resets_at: "2027-01-18T08:00:00.000Z",
+        window: { limit: "1", used: "0", resets_at: "2027-01-02T08:00:00.000Z" },
+      },
+    });
+    expect(monthlyOnly.usage.monthly.limited).toBe(true);
+    expect(monthlyOnly.usage.window.limited).toBe(false);
+    expect(monthlyOnly.usage.window.left).toBe(0);
+    const tiny = logic.parseVercelCredits({
+      token_pass: { granted: "5", remaining: "0.001", resets_at: "2027-01-18T08:00:00.000Z", window: null },
+    });
+    expect(tiny.usage.monthly.left).toBe(0);
+    expect(tiny.usage.monthly.limited).toBe(false);
   });
 });
 
@@ -564,6 +592,8 @@ describe("Rune desktop plugin", () => {
     expect(pt).toContain("99% left");
     expect(pt).toContain("$3.13 left");
     expect(pt).toContain("$0.01 used");
+    expect(pt).toContain("37% used");
+    expect(pt).toContain("1% used");
     expect(pt).toContain("resets in");
     expect(pt).not.toContain("vkey-secret-123");
     expect(pt).not.toContain("Workspace");
@@ -669,14 +699,24 @@ describe("Rune desktop plugin", () => {
   });
 
   test("keeps a stale Vercel reading when refresh fails and keeps Go independent", async () => {
+    const rapid = loadGui({
+      responses: [{ ok: true, status: 200, json: readyFixture }],
+      pluginOptions: { vercelApiKey: "k" },
+      vercelResponses: [{ ok: true, status: 200, json: vercelFixture }],
+    });
+    await flush();
+    rapid.commands.find((c) => c.id === "refresh").run();
+    await flush();
+    expect(rapid.httpRequests.length).toBe(1);
+    expect(rapid.valid()).toEqual([]);
+
     const stale = loadGui({
       responses: [{ ok: true, status: 200, json: readyFixture }],
       pluginOptions: { vercelApiKey: "k" },
       vercelResponses: [{ ok: true, status: 200, json: vercelFixture }, new Error("network down")],
     });
     await flush();
-    stale.commands.find((c) => c.id === "refresh").run();
-    await flush();
+    await refreshWithGap(stale);
     expect(stale.httpRequests.length).toBe(2);
     let pt = texts(stale.renderPanel()).join(" | ");
     expect(pt).toContain("63% left");
@@ -693,11 +733,35 @@ describe("Rune desktop plugin", () => {
       vercelResponses: [{ ok: true, status: 200, json: vercelFixture }],
     });
     await flush();
-    goDown.commands.find((c) => c.id === "refresh").run();
-    await flush();
+    await refreshWithGap(goDown);
     pt = texts(goDown.renderPanel()).join(" | ");
     expect(pt).toContain("Stale");
     expect(pt).toContain("63% left");
     expect(goDown.valid()).toEqual([]);
+  });
+
+  test("reads Vercel environment keys before the stored credential", async () => {
+    const names = ["OPENCODE_VERCEL_USAGE_KEY", "AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"] as const;
+    const saved = names.map((name) => [name, process.env[name]] as const);
+    try {
+      process.env.OPENCODE_VERCEL_USAGE_KEY = "";
+      process.env.AI_GATEWAY_API_KEY = "env-gateway-key";
+      process.env.VERCEL_OIDC_TOKEN = "";
+      const host = loadGui({
+        responses: [{ ok: true, status: 200, json: readyFixture }],
+        vercelExport: "exported-key",
+        vercelResponses: [{ ok: true, status: 200, json: vercelFixture }],
+      });
+      await flush();
+      expect(host.processRequests.length).toBe(0);
+      expect(host.httpRequests.length).toBe(1);
+      expect(host.httpRequests[0].headers.Authorization).toBe("Bearer env-gateway-key");
+      expect(host.valid()).toEqual([]);
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
   });
 });
