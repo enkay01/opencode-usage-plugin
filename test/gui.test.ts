@@ -174,6 +174,7 @@ function loadGui(options: {
   vercelResponses?: FakeHttpResponse[];
   vercelExport?: string | null | Error;
   hostProcess?: boolean;
+  platform?: string;
   vercelEnv?: Partial<Record<(typeof VERCEL_ENV_NAMES)[number], string>>;
 }) {
   const source = fs.readFileSync(path.join(ROOT, "gui/init.js"), "utf8");
@@ -243,6 +244,11 @@ function loadGui(options: {
           const out = VERCEL_ENV_NAMES.map((name) => env[name] || "").join("\n");
           return { ok: true, code: 0, stdout: out + "\n", stderr: "" };
         }
+        if (spec && spec.program === "cmd.exe") {
+          const env = options.vercelEnv || {};
+          const out = VERCEL_ENV_NAMES.filter((name) => env[name] !== undefined).map((name) => name + "=" + env[name]).join("\r\n");
+          return { ok: true, code: 0, stdout: out + "\r\n", stderr: "" };
+        }
         if (options.vercelExport instanceof Error) throw options.vercelExport;
         if (typeof options.vercelExport === "string") {
           return {
@@ -256,7 +262,7 @@ function loadGui(options: {
       },
     },
     App: {
-      Platform: "macos",
+      Platform: options.platform || "macos",
       CliCommand: () => ({ program: "opencode", args: [] }),
       PluginOptions: () => pluginOptions,
     },
@@ -787,6 +793,22 @@ describe("Rune desktop plugin", () => {
     expect(host.httpRequests[0].headers.Authorization).toBe("Bearer rune-env-key");
     expect(host.processRequests.some((r) => r.program === "/bin/sh")).toBe(true);
     expect(host.processRequests.some((r) => Array.isArray(r.args) && r.args.includes("auth"))).toBe(false);
+    expect(host.valid()).toEqual([]);
+  });
+
+  test("reads Vercel environment keys on Windows without shell expansion", async () => {
+    const host = loadGui({
+      hostProcess: false,
+      platform: "windows",
+      vercelEnv: { AI_GATEWAY_API_KEY: "win-key&safe" },
+      vercelExport: "exported-key",
+      responses: [{ ok: true, status: 200, json: readyFixture }],
+      vercelResponses: [{ ok: true, status: 200, json: vercelFixture }],
+    });
+    await flush();
+    expect(host.httpRequests.length).toBe(1);
+    expect(host.httpRequests[0].headers.Authorization).toBe("Bearer win-key&safe");
+    expect(host.processRequests.some((r) => r.program === "cmd.exe")).toBe(true);
     expect(host.valid()).toEqual([]);
   });
 });

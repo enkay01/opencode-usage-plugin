@@ -291,16 +291,25 @@ module.exports = plugin.defineWindow((ctx) => {
     const names = ["OPENCODE_VERCEL_USAGE_KEY", "AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"];
     const platform = hostPlatform();
     try {
-      let output;
       if (platform === "windows") {
-        const script = names.map((name) => "echo %" + name + "%").join("& ");
-        output = await Process.RunAsync({ program: "cmd.exe", args: ["/d", "/s", "/c", script], timeout: REQUEST_TIMEOUT_S });
-      } else if (platform === "macos" || platform === "linux") {
-        const script = 'printf "%s\\n%s\\n%s\\n" "${OPENCODE_VERCEL_USAGE_KEY:-}" "${AI_GATEWAY_API_KEY:-}" "${VERCEL_OIDC_TOKEN:-}"';
-        output = await Process.RunAsync({ program: "/bin/sh", args: ["-c", script], timeout: REQUEST_TIMEOUT_S });
-      } else {
+        const script = names.map((name) => "set " + name).join(" & ") + " & exit /b 0";
+        const output = await Process.RunAsync({ program: "cmd.exe", args: ["/d", "/s", "/c", script], timeout: REQUEST_TIMEOUT_S });
+        if (!output || output.ok !== true || typeof output.stdout !== "string") return "";
+        const values = {};
+        for (const line of output.stdout.replace(/\r/g, "").split("\n")) {
+          const split = line.indexOf("=");
+          if (split <= 0) continue;
+          const name = line.slice(0, split).trim();
+          if (names.includes(name)) values[name] = line.slice(split + 1).trim();
+        }
+        for (const name of names) {
+          if (values[name]) return values[name];
+        }
         return "";
       }
+      if (platform !== "macos" && platform !== "linux") return "";
+      const script = 'printf "%s\\n%s\\n%s\\n" "${OPENCODE_VERCEL_USAGE_KEY:-}" "${AI_GATEWAY_API_KEY:-}" "${VERCEL_OIDC_TOKEN:-}"';
+      const output = await Process.RunAsync({ program: "/bin/sh", args: ["-c", script], timeout: REQUEST_TIMEOUT_S });
       if (!output || output.ok !== true || typeof output.stdout !== "string") return "";
       const lines = output.stdout.replace(/\r/g, "").split("\n");
       for (let i = 0; i < names.length; i++) {
