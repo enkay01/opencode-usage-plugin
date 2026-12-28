@@ -88,7 +88,8 @@ describe("Vercel Token Pass meter", () => {
   test("resolves Vercel credentials in the documented order", async () => {
     const signal = new AbortController().signal
     const stored = async () => "stored-key"
-    expect(await resolveVercelKey({ OPENCODE_VERCEL_USAGE_KEY: "override", AI_GATEWAY_API_KEY: "gateway" }, undefined, stored, signal)).toBe("override")
+    expect(await resolveVercelKey({ OPENCODE_VERCEL_USAGE_KEY: " override ", AI_GATEWAY_API_KEY: "gateway" }, undefined, stored, signal)).toBe("override")
+    expect(await resolveVercelKey({ OPENCODE_VERCEL_USAGE_KEY: "   ", AI_GATEWAY_API_KEY: "gateway" }, undefined, stored, signal)).toBe("gateway")
     expect(await resolveVercelKey({ AI_GATEWAY_API_KEY: "gateway", VERCEL_OIDC_TOKEN: "oidc" }, undefined, stored, signal)).toBe("gateway")
     expect(await resolveVercelKey({ VERCEL_OIDC_TOKEN: "oidc" }, undefined, stored, signal)).toBe("oidc")
     expect(await resolveVercelKey({}, "saved", stored, signal)).toBe("saved")

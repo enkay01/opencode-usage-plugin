@@ -1,9 +1,20 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 
 const ROOT = path.join(import.meta.dir, "..");
 const logic = require(path.join(ROOT, "gui/logic.js"));
+const VERCEL_ENV_NAMES = ["OPENCODE_VERCEL_USAGE_KEY", "AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"] as const;
+const originalVercelEnv = VERCEL_ENV_NAMES.map((name) => [name, process.env[name]] as const);
+beforeEach(() => {
+  for (const name of VERCEL_ENV_NAMES) delete process.env[name];
+});
+afterAll(() => {
+  for (const [name, value] of originalVercelEnv) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
 
 type FakeNode = { type: string; props: Record<string, any>; children: FakeNode[]; content?: any; name?: string };
 
@@ -162,6 +173,8 @@ function loadGui(options: {
   pluginOptions?: Record<string, any>;
   vercelResponses?: FakeHttpResponse[];
   vercelExport?: string | null | Error;
+  hostProcess?: boolean;
+  vercelEnv?: Partial<Record<(typeof VERCEL_ENV_NAMES)[number], string>>;
 }) {
   const source = fs.readFileSync(path.join(ROOT, "gui/init.js"), "utf8");
   const { ui, problems, pressables } = makeUi();
@@ -225,6 +238,11 @@ function loadGui(options: {
     Process: {
       RunAsync: async (spec: any) => {
         processRequests.push(spec);
+        if (spec && (spec.program === "/bin/sh" || spec.program === "sh")) {
+          const env = options.vercelEnv || {};
+          const out = VERCEL_ENV_NAMES.map((name) => env[name] || "").join("\n");
+          return { ok: true, code: 0, stdout: out + "\n", stderr: "" };
+        }
         if (options.vercelExport instanceof Error) throw options.vercelExport;
         if (typeof options.vercelExport === "string") {
           return {
@@ -238,6 +256,7 @@ function loadGui(options: {
       },
     },
     App: {
+      Platform: "macos",
       CliCommand: () => ({ program: "opencode", args: [] }),
       PluginOptions: () => pluginOptions,
     },
@@ -258,8 +277,8 @@ function loadGui(options: {
     if (name === "./logic") return logic;
     throw new Error("unexpected require " + name);
   };
-  const factory = new Function("require", "module", "exports", "task", source);
-  factory(customRequire, module, module.exports, task);
+  const factory = new Function("require", "module", "exports", "task", "process", source);
+  factory(customRequire, module, module.exports, task, options.hostProcess === false ? undefined : process);
   (module.exports as (ctx: any) => void)(ctx);
   const dir = options.directory ?? "/workspace/demo";
   const render = (slotId: string, props: Record<string, any> = { directory: dir }) => {
@@ -741,27 +760,33 @@ describe("Rune desktop plugin", () => {
   });
 
   test("reads Vercel environment keys before the stored credential", async () => {
-    const names = ["OPENCODE_VERCEL_USAGE_KEY", "AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"] as const;
-    const saved = names.map((name) => [name, process.env[name]] as const);
-    try {
-      process.env.OPENCODE_VERCEL_USAGE_KEY = "";
-      process.env.AI_GATEWAY_API_KEY = "env-gateway-key";
-      process.env.VERCEL_OIDC_TOKEN = "";
-      const host = loadGui({
-        responses: [{ ok: true, status: 200, json: readyFixture }],
-        vercelExport: "exported-key",
-        vercelResponses: [{ ok: true, status: 200, json: vercelFixture }],
-      });
-      await flush();
-      expect(host.processRequests.length).toBe(0);
-      expect(host.httpRequests.length).toBe(1);
-      expect(host.httpRequests[0].headers.Authorization).toBe("Bearer env-gateway-key");
-      expect(host.valid()).toEqual([]);
-    } finally {
-      for (const [name, value] of saved) {
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
-      }
-    }
+    process.env.OPENCODE_VERCEL_USAGE_KEY = "   ";
+    process.env.AI_GATEWAY_API_KEY = "env-gateway-key";
+    const host = loadGui({
+      responses: [{ ok: true, status: 200, json: readyFixture }],
+      vercelExport: "exported-key",
+      vercelResponses: [{ ok: true, status: 200, json: vercelFixture }],
+    });
+    await flush();
+    expect(host.processRequests.length).toBe(0);
+    expect(host.httpRequests.length).toBe(1);
+    expect(host.httpRequests[0].headers.Authorization).toBe("Bearer env-gateway-key");
+    expect(host.valid()).toEqual([]);
+  });
+
+  test("reads Vercel environment keys through the host process without a window process global", async () => {
+    const host = loadGui({
+      hostProcess: false,
+      vercelEnv: { AI_GATEWAY_API_KEY: "rune-env-key" },
+      vercelExport: "exported-key",
+      responses: [{ ok: true, status: 200, json: readyFixture }],
+      vercelResponses: [{ ok: true, status: 200, json: vercelFixture }],
+    });
+    await flush();
+    expect(host.httpRequests.length).toBe(1);
+    expect(host.httpRequests[0].headers.Authorization).toBe("Bearer rune-env-key");
+    expect(host.processRequests.some((r) => r.program === "/bin/sh")).toBe(true);
+    expect(host.processRequests.some((r) => Array.isArray(r.args) && r.args.includes("auth"))).toBe(false);
+    expect(host.valid()).toEqual([]);
   });
 });

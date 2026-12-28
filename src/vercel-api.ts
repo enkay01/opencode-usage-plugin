@@ -29,8 +29,10 @@ export async function resolveVercelKey(
   readCredential: (signal: AbortSignal) => Promise<string | undefined>,
   signal: AbortSignal,
 ): Promise<string | undefined> {
-  const envKey = env.OPENCODE_VERCEL_USAGE_KEY || env.AI_GATEWAY_API_KEY || env.VERCEL_OIDC_TOKEN
-  if (envKey) return envKey
-  if (savedKey) return savedKey
-  return readCredential(signal)
+  for (const value of [env.OPENCODE_VERCEL_USAGE_KEY, env.AI_GATEWAY_API_KEY, env.VERCEL_OIDC_TOKEN]) {
+    if (typeof value === "string" && value.trim()) return value.trim()
+  }
+  if (savedKey && savedKey.trim()) return savedKey.trim()
+  const stored = await readCredential(signal)
+  return typeof stored === "string" && stored.trim() ? stored.trim() : undefined
 }

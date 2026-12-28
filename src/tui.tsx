@@ -116,9 +116,11 @@ export default Plugin.define({
       } catch (error) {
         if (disposed) return
         if (error instanceof VercelHttpError && error.status === 401) {
+          savedVercelKey = undefined
           setVercelUsage(undefined)
           setVercelStatus("Vercel key was rejected")
         } else if (error instanceof VercelHttpError && error.status === 403) {
+          savedVercelKey = undefined
           setVercelUsage(undefined)
           setVercelStatus("Vercel key cannot read usage. Use a standard AI Gateway key.")
         } else if (vercelUsage()) {

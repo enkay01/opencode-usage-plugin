@@ -250,13 +250,62 @@ module.exports = plugin.defineWindow((ctx) => {
         }
       }
     } catch (e) {}
+    return "";
+  }
+
+  function hasDirectEnv() {
     try {
-      const env = typeof process !== "undefined" && process && process.env ? process.env : null;
-      if (env) {
-        for (const name of ["OPENCODE_VERCEL_USAGE_KEY", "AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"]) {
-          const value = env[name];
-          if (typeof value === "string" && value.trim()) return value.trim();
-        }
+      return typeof process !== "undefined" && !!(process && process.env);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function directEnvKey() {
+    try {
+      const env = process.env;
+      for (const name of ["OPENCODE_VERCEL_USAGE_KEY", "AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"]) {
+        const value = env[name];
+        if (typeof value === "string" && value.trim()) return value.trim();
+      }
+    } catch (e) {}
+    return "";
+  }
+
+  function hostPlatform() {
+    try {
+      if (App && typeof App.Platform === "string" && App.Platform) return App.Platform;
+    } catch (e) {}
+    try {
+      if (typeof process !== "undefined" && process && typeof process.platform === "string") {
+        if (process.platform === "win32") return "windows";
+        if (process.platform === "darwin") return "macos";
+        if (process.platform === "linux") return "linux";
+      }
+    } catch (e) {}
+    return "";
+  }
+
+  async function processEnvKey() {
+    if (!Process || typeof Process.RunAsync !== "function") return "";
+    const names = ["OPENCODE_VERCEL_USAGE_KEY", "AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"];
+    const platform = hostPlatform();
+    try {
+      let output;
+      if (platform === "windows") {
+        const script = names.map((name) => "echo %" + name + "%").join("& ");
+        output = await Process.RunAsync({ program: "cmd.exe", args: ["/d", "/s", "/c", script], timeout: REQUEST_TIMEOUT_S });
+      } else if (platform === "macos" || platform === "linux") {
+        const script = 'printf "%s\\n%s\\n%s\\n" "${OPENCODE_VERCEL_USAGE_KEY:-}" "${AI_GATEWAY_API_KEY:-}" "${VERCEL_OIDC_TOKEN:-}"';
+        output = await Process.RunAsync({ program: "/bin/sh", args: ["-c", script], timeout: REQUEST_TIMEOUT_S });
+      } else {
+        return "";
+      }
+      if (!output || output.ok !== true || typeof output.stdout !== "string") return "";
+      const lines = output.stdout.replace(/\r/g, "").split("\n");
+      for (let i = 0; i < names.length; i++) {
+        const value = (lines[i] || "").trim();
+        if (value && value !== "%" + names[i] + "%") return value;
       }
     } catch (e) {}
     return "";
@@ -275,17 +324,22 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   async function readVercelKey() {
-    if (vercelKeyCache) return vercelKeyCache;
     const configured = optionVercelKey();
-    if (configured) {
-      vercelKeyCache = configured;
-      return configured;
+    if (configured) return configured;
+    if (hasDirectEnv()) {
+      const envKey = directEnvKey();
+      if (envKey) return envKey;
+    } else {
+      const envKey = await processEnvKey();
+      if (envKey) return envKey;
     }
+    if (vercelKeyCache) return vercelKeyCache;
     if (!Process || typeof Process.RunAsync !== "function") return "";
     try {
       let cli = null;
       if (App && typeof App.CliCommand === "function") cli = App.CliCommand();
-      const program = cli && cli.program ? cli.program : (typeof process !== "undefined" && process.platform === "win32" ? "opencode.cmd" : "opencode");
+      const fallback = hostPlatform() === "windows" ? "opencode.cmd" : "opencode";
+      const program = cli && cli.program ? cli.program : fallback;
       const args = (cli && Array.isArray(cli.args) ? cli.args : []).concat(["auth", "export", "vercel"]);
       const output = await Process.RunAsync({ program, args, timeout: REQUEST_TIMEOUT_S });
       const key = parseExportedCredential(output);
@@ -329,10 +383,12 @@ module.exports = plugin.defineWindow((ctx) => {
       if (!res || !res.ok) {
         const status = res && typeof res.status === "number" ? res.status : 0;
         if (status === 401) {
+          vercelKeyCache = "";
           commitVercel({ usage: null, phase: "error", stale: false, statusText: "Vercel key was rejected" });
           return;
         }
         if (status === 403) {
+          vercelKeyCache = "";
           commitVercel({ usage: null, phase: "error", stale: false, statusText: "Vercel key cannot read usage. Use a standard AI Gateway key." });
           return;
         }
@@ -616,14 +672,13 @@ module.exports = plugin.defineWindow((ctx) => {
     const rowChildren = [headerBlock, ui.divider({ key: "gou.vercel.div", color: "border-weak" })];
     summary.rows.forEach((item, index) => {
       if (index > 0) rowChildren.push(ui.divider({ key: "gou.vercel.row.div." + item.key, color: "border-weak" }));
-      const pctText = item.left != null ? item.left + "% left" : item.amount;
       rowChildren.push(
         ui.col({ key: "gou.vercel.row." + item.key, w: "full", pad: 12, gap: 8 }, [
           ui.row({ key: "gou.vercel.row." + item.key + ".top", gap: 8, align: "center", w: "full" }, [
             ui.box({ key: "gou.vercel.row." + item.key + ".dot", w: 8, h: 8, radius: 4, fill: item.tone }),
             ui.text(item.label, { key: "gou.vercel.row." + item.key + ".label", size: 13, weight: "medium", color: "text-base", grow: 1, noWrap: true }),
             item.limited ? ui.badge({ key: "gou.vercel.row." + item.key + ".limited", text: "Exhausted", variant: "danger" }) : null,
-            ui.text(pctText, { key: "gou.vercel.row." + item.key + ".left", size: 12.5, weight: "semibold", color: item.tone, tabular: true, mono: true, noWrap: true }),
+            item.left != null ? ui.text(item.left + "% left", { key: "gou.vercel.row." + item.key + ".left", size: 12.5, weight: "semibold", color: item.tone, tabular: true, mono: true, noWrap: true }) : null,
           ].filter(Boolean)),
           item.left != null
             ? ui.progressBar({ key: "gou.vercel.row." + item.key + ".bar", value: item.left, max: 100, tone: toneName(item.tone), height: 4, label: item.help })
