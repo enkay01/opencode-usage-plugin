@@ -1,10 +1,10 @@
-/** Read the active Go credential through OpenCode's supported local export command.
+/** Read an active key through OpenCode's supported local export command.
  * Never log its output or persist it. The targeted export excludes other integrations.
  */
-export async function readGoCredential(signal: AbortSignal): Promise<string | undefined> {
+async function readCredential(target: string, signal: AbortSignal): Promise<string | undefined> {
   const command = process.platform === "win32"
-    ? ["cmd.exe", "/d", "/s", "/c", "opencode.cmd auth export opencode-go"]
-    : ["opencode", "auth", "export", "opencode-go"]
+    ? ["cmd.exe", "/d", "/s", "/c", `opencode.cmd auth export ${target}`]
+    : ["opencode", "auth", "export", target]
   const child = Bun.spawn(command, { stdout: "pipe", stderr: "ignore", stdin: "ignore" })
   const abort = () => child.kill()
   signal.addEventListener("abort", abort, { once: true })
@@ -21,4 +21,12 @@ export async function readGoCredential(signal: AbortSignal): Promise<string | un
   } finally {
     signal.removeEventListener("abort", abort)
   }
+}
+
+export function readGoCredential(signal: AbortSignal): Promise<string | undefined> {
+  return readCredential("opencode-go", signal)
+}
+
+export function readVercelCredential(signal: AbortSignal): Promise<string | undefined> {
+  return readCredential("vercel", signal)
 }

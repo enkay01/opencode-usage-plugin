@@ -141,10 +141,15 @@ async function flush() {
   for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
 }
 
+type FakeHttpResponse = { ok?: boolean; status?: number; json?: any; text?: string; error?: string } | Error;
+
 function loadGui(options: {
   responses?: Array<{ ok?: boolean; status?: number; json?: any; error?: string } | Error>;
   live?: boolean;
   directory?: string;
+  pluginOptions?: Record<string, any>;
+  vercelResponses?: FakeHttpResponse[];
+  vercelExport?: string | null | Error;
 }) {
   const source = fs.readFileSync(path.join(ROOT, "gui/init.js"), "utf8");
   const { ui, problems, pressables } = makeUi();
@@ -155,6 +160,8 @@ function loadGui(options: {
   const requests: any[] = [];
   const publishedGo: any[] = [];
   const openedPanels: string[] = [];
+  const httpRequests: any[] = [];
+  const processRequests: any[] = [];
   let fireVersion = 0;
   const signal = {
     Version: () => fireVersion,
@@ -165,6 +172,8 @@ function loadGui(options: {
   };
   const responses = options.responses ? [...options.responses] : [];
   const live = options.live !== false;
+  const pluginOptions = options.pluginOptions || {};
+  const vercelResponses = options.vercelResponses ? [...options.vercelResponses] : [];
   const services: Record<string, any> = {
     Server: {
       IsLive: () => live,
@@ -183,8 +192,46 @@ function loadGui(options: {
     Sessions: { Routed: () => null },
     Layout: { OpenPanel: (id: string) => { openedPanels.push(id); } },
     Console: { Warn: (msg: string) => problems.push("console.warn: " + msg) },
+    Http: {
+      FetchAsync: async (request: any) => {
+        httpRequests.push(request);
+        const next = vercelResponses.length > 1 ? vercelResponses.shift()! : vercelResponses[0];
+        if (next instanceof Error) throw next;
+        if (!next) return { ok: false, status: 500, headers: {}, text: "", error: "no fixture" };
+        const status = next.status ?? 200;
+        const ok = next.ok !== undefined ? next.ok : status >= 200 && status < 300;
+        return {
+          ok,
+          status,
+          headers: {},
+          text: next.text ?? (next.json !== undefined ? JSON.stringify(next.json) : ""),
+          json: next.json,
+          error: next.error,
+        };
+      },
+    },
+    Process: {
+      RunAsync: async (spec: any) => {
+        processRequests.push(spec);
+        if (options.vercelExport instanceof Error) throw options.vercelExport;
+        if (typeof options.vercelExport === "string") {
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify([{ id: "cred_vercel", integrationID: "vercel", label: "Token Pass", active: true, value: { type: "key", key: options.vercelExport } }]),
+            stderr: "",
+          };
+        }
+        return { ok: true, code: 0, stdout: "[]", stderr: "" };
+      },
+    },
+    App: {
+      CliCommand: () => ({ program: "opencode", args: [] }),
+      PluginOptions: () => pluginOptions,
+    },
   };
   const ctx = {
+    options: pluginOptions,
     CreateSignal: () => signal,
     GetService: (name: string) => services[name] || null,
     AddSlot: (spec: any) => { slots.push(spec); return { Withdraw() {} }; },
@@ -213,7 +260,7 @@ function loadGui(options: {
     return panels[0].render(null, props);
   };
   return {
-    slots, panels, commands, requests, publishedGo, openedPanels, problems, pressables, delayed,
+    slots, panels, commands, requests, publishedGo, openedPanels, problems, pressables, delayed, httpRequests, processRequests,
     render, renderPanel,
     valid: () => [...new Set(problems)],
   };
@@ -250,6 +297,22 @@ const readyFixture = {
   },
 };
 
+const vercelFixture = {
+  balance: "-0.0827036",
+  token_pass: {
+    granted: "5",
+    remaining: "3.1289040324",
+    resets_at: "2027-01-18T08:00:00.000Z",
+    window: {
+      limit: "1",
+      used: "0.0124177506",
+      started_at: "2026-12-28T14:38:19.359Z",
+      resets_at: "2027-01-02T08:00:00.000Z",
+    },
+  },
+  total_used: "10.4124919743",
+};
+
 describe("GUI logic", () => {
   test("remaining and threshold tones", () => {
     expect(logic.remaining({ percent: 46 })).toBe(54);
@@ -277,6 +340,75 @@ describe("GUI logic", () => {
     expect(logic.parseLimits({ data: { workspace: { name: "Default", usageURL: "x" }, budgets: [] } }).kind).toBe("no-go");
     expect(logic.parseLimits({ data: { go: { rolling: { percent: "x" } } } }).kind).toBe("invalid");
   });
+  test("parses Vercel Token Pass credits", () => {
+    const ready = logic.parseVercelCredits(vercelFixture);
+    expect(ready.kind).toBe("ready");
+    expect(ready.usage.plan).toBe("Token Pass");
+    expect(ready.usage.monthly.left).toBe(63);
+    expect(ready.usage.monthly.resetsAt).toBe(Date.parse("2027-01-18T08:00:00.000Z"));
+    expect(ready.usage.window.left).toBe(99);
+    expect(ready.usage.window.rawLeft).toBe(99);
+    const plus = logic.parseVercelCredits({
+      token_pass: { granted: "20", remaining: "10", resets_at: "2027-01-18T08:00:00.000Z", window: null },
+    });
+    expect(plus.kind).toBe("ready");
+    expect(plus.usage.plan).toBe("Token Pass Plus");
+    expect(plus.usage.window).toBeNull();
+    expect(plus.usage.monthly.left).toBe(50);
+    const inferred = logic.parseVercelCredits({
+      token_pass: {
+        remaining: "2",
+        resets_at: "2027-01-18T08:00:00.000Z",
+        window: { limit: "1", used: "0.5", resets_at: "2026-12-28T19:38:19.359Z" },
+      },
+    });
+    expect(inferred.kind).toBe("ready");
+    expect(inferred.usage.monthly.granted).toBe(5);
+    expect(inferred.usage.monthly.left).toBe(40);
+    expect(logic.parseVercelCredits({ token_pass: null }).kind).toBe("no-pass");
+    expect(logic.parseVercelCredits({ token_pass: { remaining: null, resets_at: "x" } }).kind).toBe("unavailable");
+    expect(logic.parseVercelCredits({ token_pass: { granted: "x", remaining: "1", resets_at: "2027-01-18T08:00:00.000Z" } }).kind).toBe("invalid");
+  });
+  test("caps the 5-hour Vercel window by monthly remaining and formats rows", () => {
+    const capped = logic.parseVercelCredits({
+      token_pass: {
+        granted: "5",
+        remaining: "0.5",
+        resets_at: "2027-01-18T08:00:00.000Z",
+        window: { limit: "1", used: "0", resets_at: "2026-12-28T19:38:19.359Z" },
+      },
+    });
+    expect(capped.kind).toBe("ready");
+    expect(capped.usage.monthly.left).toBe(10);
+    expect(capped.usage.window.left).toBe(50);
+    expect(capped.usage.window.rawLeft).toBe(100);
+    expect(capped.usage.window.capped).toBe(true);
+    expect(capped.usage.window.resetAt).toBe(Date.parse("2027-01-18T08:00:00.000Z"));
+    const sum = logic.vercelSummary(logic.parseVercelCredits(vercelFixture).usage, Date.parse("2026-12-28T15:00:00.000Z"));
+    expect(sum.binding.key).toBe("monthly");
+    expect(sum.binding.left).toBe(63);
+    expect(sum.binding.amount).toBe("$3.13 left");
+    expect(sum.rows.map((r: any) => r.key)).toEqual(["window", "monthly"]);
+    expect(sum.rows.map((r: any) => r.amount)).toEqual(["$0.01 used", "$3.13 left"]);
+    expect(sum.rows[0].tone).toBe("status-success");
+  });
+  test("marks exhausted Vercel windows as danger", () => {
+    const out = logic.parseVercelCredits({
+      token_pass: {
+        granted: "5",
+        remaining: "0",
+        resets_at: "2027-01-18T08:00:00.000Z",
+        window: { limit: "1", used: "1", resets_at: "2026-12-28T19:38:19.359Z" },
+      },
+    });
+    expect(out.kind).toBe("ready");
+    expect(out.usage.monthly.left).toBe(0);
+    expect(out.usage.monthly.limited).toBe(true);
+    expect(out.usage.window.limited).toBe(true);
+    const sum = logic.vercelSummary(out.usage, Date.parse("2026-12-28T15:00:00.000Z"));
+    expect(sum.binding.limited).toBe(true);
+    expect(sum.binding.tone).toBe("status-danger");
+  });
 });
 
 describe("Rune desktop plugin", () => {
@@ -285,6 +417,7 @@ describe("Rune desktop plugin", () => {
     expect(toml).toContain('id = "go-usage-meter"');
     expect(toml).toContain('entry = "init.js"');
     expect(toml).toContain('contract = "1.22"');
+    expect(toml).toContain('capabilities = ["network", "process"]');
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
     expect(pkg.exports["./gui-experimental"]).toBe("./gui/plugin.toml");
     expect(pkg.exports["./tui"]).toBe("./src/tui.tsx");
@@ -401,5 +534,170 @@ describe("Rune desktop plugin", () => {
     expect(cs[1].props.progress).toBe("status-danger");
     expect(texts(host.renderPanel()).join(" | ")).toContain("Rate-limited");
     expect(host.valid()).toEqual([]);
+  });
+
+  test("shows Vercel Token Pass under Other providers and keeps the header Go-only", async () => {
+    const host = loadGui({
+      responses: [{ ok: true, status: 200, json: readyFixture }],
+      pluginOptions: { vercelApiKey: "vkey-secret-123" },
+      vercelResponses: [{ ok: true, status: 200, json: vercelFixture }],
+    });
+    await flush();
+    expect(host.valid()).toEqual([]);
+    expect(host.processRequests.length).toBe(0);
+    expect(host.httpRequests.length).toBe(1);
+    expect(host.httpRequests[0].method).toBe("GET");
+    expect(host.httpRequests[0].url).toBe("https://ai-gateway.vercel.sh/v1/credits");
+    expect(host.httpRequests[0].headers.Authorization).toBe("Bearer vkey-secret-123");
+
+    const header = host.render("session.header");
+    expect(circles(header).length).toBe(3);
+    expect(texts(header).join(" | ")).not.toContain("Vercel");
+    expect(host.publishedGo.at(-1)).toEqual(readyFixture.data.go);
+
+    const panel = host.renderPanel();
+    const pt = texts(panel).join(" | ");
+    expect(pt).toContain("Other providers");
+    expect(pt).toContain("Vercel");
+    expect(pt).toContain("Token Pass");
+    expect(pt).toContain("63% left");
+    expect(pt).toContain("99% left");
+    expect(pt).toContain("$3.13 left");
+    expect(pt).toContain("$0.01 used");
+    expect(pt).toContain("resets in");
+    expect(pt).not.toContain("vkey-secret-123");
+    expect(pt).not.toContain("Workspace");
+    expect(pt).not.toContain("shared across");
+    expect(host.problems.join(" ")).not.toContain("vkey-secret-123");
+
+    const bars = allNodes(panel).filter((n) => n.type === "progressBar");
+    expect(bars.length).toBe(7);
+    expect(bars.slice(0, 4).map((b) => b.props.value)).toEqual([24, 54, 24, 62]);
+    expect(bars.slice(4).map((b) => b.props.value)).toEqual([63, 99, 63]);
+    expect(host.valid()).toEqual([]);
+  });
+
+  test("renders Token Pass Plus with monthly only and resumes Vercel rows", async () => {
+    const plus = { token_pass: { granted: "20", remaining: "8", resets_at: "2027-01-18T08:00:00.000Z", window: null } };
+    const host = loadGui({
+      responses: [{ ok: true, status: 200, json: readyFixture }],
+      pluginOptions: { vercelApiKey: "vkey" },
+      vercelResponses: [{ ok: true, status: 200, json: plus }],
+    });
+    await flush();
+    const panel = host.renderPanel();
+    const pt = texts(panel).join(" | ");
+    expect(pt).toContain("Other providers");
+    expect(pt).toContain("Token Pass Plus");
+    expect(pt).toContain("40% left");
+    expect(pt).toContain("$8.00 left");
+    expect(allNodes(panel).some((n) => String(n.props.key || "").includes("gou.vercel.row.window"))).toBe(false);
+    const bars = allNodes(panel).filter((n) => n.type === "progressBar");
+    expect(bars.length).toBe(6);
+    expect(bars.slice(4).map((b) => b.props.value)).toEqual([40, 40]);
+    expect(host.valid()).toEqual([]);
+  });
+
+  test("reads a Vercel credential from opencode auth export and hides the section without one", async () => {
+    const exported = loadGui({
+      responses: [{ ok: true, status: 200, json: readyFixture }],
+      vercelExport: "exported-vercel-key",
+      vercelResponses: [{ ok: true, status: 200, json: vercelFixture }],
+    });
+    await flush();
+    expect(exported.processRequests.length).toBe(1);
+    expect(exported.processRequests[0].args).toEqual(["auth", "export", "vercel"]);
+    expect(exported.httpRequests.length).toBe(1);
+    expect(exported.httpRequests[0].headers.Authorization).toBe("Bearer exported-vercel-key");
+    expect(texts(exported.renderPanel()).join(" | ")).toContain("Other providers");
+    expect(exported.valid()).toEqual([]);
+
+    const none = loadGui({ responses: [{ ok: true, status: 200, json: readyFixture }], vercelExport: null });
+    await flush();
+    expect(none.processRequests.length).toBe(1);
+    expect(none.httpRequests.length).toBe(0);
+    const nt = texts(none.renderPanel()).join(" | ");
+    expect(nt).not.toContain("Other providers");
+    expect(none.valid()).toEqual([]);
+  });
+
+  test("handles Vercel forbidden, rejected, no-pass and offline states without fake data", async () => {
+    const forbidden = loadGui({
+      responses: [{ ok: true, status: 200, json: readyFixture }],
+      pluginOptions: { vercelApiKey: "k" },
+      vercelResponses: [{ ok: false, status: 403, json: { error: { code: "forbidden" } } }],
+    });
+    await flush();
+    let pt = texts(forbidden.renderPanel()).join(" | ");
+    expect(pt).toContain("Other providers");
+    expect(pt).toContain("Use a standard AI Gateway key");
+    expect(circles(forbidden.render("session.header")).length).toBe(3);
+    expect(forbidden.valid()).toEqual([]);
+
+    const rejected = loadGui({
+      responses: [{ ok: true, status: 200, json: readyFixture }],
+      pluginOptions: { vercelApiKey: "k" },
+      vercelResponses: [{ ok: false, status: 401, json: {} }],
+    });
+    await flush();
+    expect(texts(rejected.renderPanel()).join(" | ")).toContain("Vercel key was rejected");
+    expect(rejected.valid()).toEqual([]);
+
+    const noPass = loadGui({
+      responses: [{ ok: true, status: 200, json: readyFixture }],
+      pluginOptions: { vercelApiKey: "k" },
+      vercelResponses: [{ ok: true, status: 200, json: { balance: "5", token_pass: null, total_used: "0" } }],
+    });
+    await flush();
+    pt = texts(noPass.renderPanel()).join(" | ");
+    expect(pt).toContain("Other providers");
+    expect(pt).toContain("No active Vercel Token Pass");
+    expect(allNodes(noPass.renderPanel()).some((n) => String(n.props.key || "").includes("gou.vercel.binding"))).toBe(false);
+    expect(noPass.valid()).toEqual([]);
+
+    const offline = loadGui({
+      responses: [{ ok: true, status: 200, json: readyFixture }],
+      live: false,
+      pluginOptions: { vercelApiKey: "k" },
+      vercelResponses: [{ ok: true, status: 200, json: vercelFixture }],
+    });
+    await flush();
+    expect(offline.httpRequests.length).toBe(0);
+    expect(texts(offline.renderPanel()).join(" | ")).toContain("Other providers");
+    expect(texts(offline.renderPanel()).join(" | ")).toContain("unavailable on this offline window");
+    expect(offline.valid()).toEqual([]);
+  });
+
+  test("keeps a stale Vercel reading when refresh fails and keeps Go independent", async () => {
+    const stale = loadGui({
+      responses: [{ ok: true, status: 200, json: readyFixture }],
+      pluginOptions: { vercelApiKey: "k" },
+      vercelResponses: [{ ok: true, status: 200, json: vercelFixture }, new Error("network down")],
+    });
+    await flush();
+    stale.commands.find((c) => c.id === "refresh").run();
+    await flush();
+    expect(stale.httpRequests.length).toBe(2);
+    let pt = texts(stale.renderPanel()).join(" | ");
+    expect(pt).toContain("63% left");
+    expect(pt).toContain("Stale");
+    expect(circles(stale.render("session.header")).length).toBe(3);
+    expect(stale.valid()).toEqual([]);
+
+    const goDown = loadGui({
+      responses: [
+        { ok: true, status: 200, json: readyFixture },
+        new Error("go down"),
+      ],
+      pluginOptions: { vercelApiKey: "k" },
+      vercelResponses: [{ ok: true, status: 200, json: vercelFixture }],
+    });
+    await flush();
+    goDown.commands.find((c) => c.id === "refresh").run();
+    await flush();
+    pt = texts(goDown.renderPanel()).join(" | ");
+    expect(pt).toContain("Stale");
+    expect(pt).toContain("63% left");
+    expect(goDown.valid()).toEqual([]);
   });
 });
