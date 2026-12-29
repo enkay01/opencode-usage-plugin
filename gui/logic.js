@@ -1,6 +1,6 @@
 "use strict";
 
-const V = require("./vercel-usage.cjs");
+const V = require("./vercel-usage");
 
 // Pure helpers shared by the Rune desktop plugin and its tests.
 // No host APIs are used here.

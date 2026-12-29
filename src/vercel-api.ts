@@ -1,5 +1,5 @@
-import { parseVercelCredits, vercelSummary, formatUsd, toneForVercel } from "../gui/vercel-usage.cjs"
-import type { VercelCreditsResult, VercelMonthly, VercelSummary, VercelSummaryRow, VercelTone, VercelUsage, VercelWindow } from "../gui/vercel-usage.cjs"
+import { parseVercelCredits, vercelSummary, formatUsd, toneForVercel } from "../gui/vercel-usage.js"
+import type { VercelCreditsResult, VercelMonthly, VercelSummary, VercelSummaryRow, VercelTone, VercelUsage, VercelWindow } from "../gui/vercel-usage.js"
 
 export { parseVercelCredits, vercelSummary, formatUsd, toneForVercel }
 export type { VercelCreditsResult, VercelMonthly, VercelSummary, VercelSummaryRow, VercelTone, VercelUsage, VercelWindow }
