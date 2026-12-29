@@ -673,9 +673,6 @@ module.exports = plugin.defineWindow((ctx) => {
           noWrap: true,
         }),
       ].filter(Boolean)),
-      binding.left != null
-        ? ui.progressBar({ key: "gou.vercel.bar", value: binding.left, max: 100, tone: toneName(binding.tone), height: 4, label: binding.help })
-        : null,
     ].filter(Boolean));
 
     const rowChildren = [headerBlock, ui.divider({ key: "gou.vercel.div", color: "border-weak" })];

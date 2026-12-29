@@ -626,9 +626,9 @@ describe("Rune desktop plugin", () => {
     expect(host.problems.join(" ")).not.toContain("vkey-secret-123");
 
     const bars = allNodes(panel).filter((n) => n.type === "progressBar");
-    expect(bars.length).toBe(7);
+    expect(bars.length).toBe(6);
     expect(bars.slice(0, 4).map((b) => b.props.value)).toEqual([24, 54, 24, 62]);
-    expect(bars.slice(4).map((b) => b.props.value)).toEqual([63, 99, 63]);
+    expect(bars.slice(4).map((b) => b.props.value)).toEqual([99, 63]);
     expect(host.valid()).toEqual([]);
   });
 
@@ -648,8 +648,8 @@ describe("Rune desktop plugin", () => {
     expect(pt).toContain("$8.00 left");
     expect(allNodes(panel).some((n) => String(n.props.key || "").includes("gou.vercel.row.window"))).toBe(false);
     const bars = allNodes(panel).filter((n) => n.type === "progressBar");
-    expect(bars.length).toBe(6);
-    expect(bars.slice(4).map((b) => b.props.value)).toEqual([40, 40]);
+    expect(bars.length).toBe(5);
+    expect(bars.slice(4).map((b) => b.props.value)).toEqual([40]);
     expect(host.valid()).toEqual([]);
   });
 
