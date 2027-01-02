@@ -4,6 +4,6 @@ version = "0.2.0"
 contract = "1.22"
 entry = "init.js"
 capabilities = ["network", "process"]
-description = "Shows the remaining OpenCode Go 5-hour, weekly and monthly allowance in the session header, plus a breakdown panel with an Other providers section."
+description = "Shows the remaining OpenCode Go 5-hour, weekly and monthly allowance in the session header, plus Vercel and Nexus Fireworks usage in the Other providers section of the breakdown panel."
 authors = ["enkay01"]
 license = "MIT"

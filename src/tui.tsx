@@ -1,12 +1,25 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { createSignal, For, Show } from "solid-js"
 import { readGoKeyUsage } from "./go-api"
-import { readGoCredential, readVercelCredential } from "./credential"
+import { readCredential, readGoCredential, readVercelCredential } from "./credential"
 import { circle, remaining, resetIn, type GoUsage, type Meter } from "./format"
 import { readVercelCredits, resolveVercelKey, vercelSummary, VercelHttpError, type VercelUsage } from "./vercel-api"
+import {
+  nexusGatewayBase,
+  nexusSummary,
+  readNexusUsage,
+  readOpenCodeConfigNexusKey,
+  resolveNexusKey,
+  NexusHttpError,
+  type NexusIdentity,
+  type NexusUsage,
+} from "./nexus-api"
 
 const REFRESH_MS = 30_000
 const EVENT_DELAY_MS = 2_000
+const NEXUS_POLL_MS = 60_000
+const NEXUS_NO_PLAN_POLL_MS = 5 * 60_000
+const NEXUS_MANUAL_GAP_MS = 10_000
 
 export default Plugin.define({
   id: "go-usage-meter",
@@ -16,6 +29,9 @@ export default Plugin.define({
     const [vercelUsage, setVercelUsage] = createSignal<VercelUsage>()
     const [vercelStatus, setVercelStatus] = createSignal("")
     const [vercelShown, setVercelShown] = createSignal(false)
+    const [nexusUsage, setNexusUsage] = createSignal<NexusUsage>()
+    const [nexusStatus, setNexusStatus] = createSignal("")
+    const [nexusShown, setNexusShown] = createSignal(false)
     let controller: AbortController | undefined
     let savedKey: string | undefined
     let disposed = false
@@ -29,6 +45,16 @@ export default Plugin.define({
     let vercelPending = false
     let vercelLastRequest = 0
     let vercelScheduled: ReturnType<typeof setTimeout> | undefined
+    let nexusController: AbortController | undefined
+    let savedNexusKey: string | undefined
+    let nexusIdentity: NexusIdentity | undefined
+    let nexusInFlight = false
+    let nexusPending = false
+    let nexusLastRequest = 0
+    let nexusScheduled: ReturnType<typeof setTimeout> | undefined
+    let nexusCooldownUntil = 0
+    let nexusCooldownKind = ""
+    let nexusNoPlan = false
 
     async function refresh() {
       if (disposed) return
@@ -139,16 +165,152 @@ export default Plugin.define({
       const delay = Math.max(EVENT_DELAY_MS, vercelLastRequest + 10_000 - Date.now())
       vercelScheduled = setTimeout(() => { vercelScheduled = undefined; void refreshVercel() }, delay)
     }
+    function optionNexusKey(): string {
+      try {
+        const value = context.options && context.options.nexusFireworksApiKey
+        return typeof value === "string" && value.trim() ? value.trim() : ""
+      } catch {
+        return ""
+      }
+    }
+    async function refreshNexus(force = false) {
+      if (disposed) return
+      const now = Date.now()
+      if (nexusCooldownUntil > now && !(force && nexusCooldownKind !== "rate")) return
+      const minGap = force ? NEXUS_MANUAL_GAP_MS : (nexusNoPlan ? NEXUS_NO_PLAN_POLL_MS : NEXUS_POLL_MS)
+      if (now - nexusLastRequest < minGap) return
+      if (nexusInFlight) { nexusPending = true; return }
+      nexusInFlight = true
+      nexusLastRequest = now
+      nexusController = new AbortController()
+      const signal = nexusController.signal
+      const deadline = setTimeout(() => nexusController?.abort(), 15_000)
+      try {
+        const baseUrl = nexusGatewayBase(process.env)
+        const overrideKey = optionNexusKey() || (process.env.OPENCODE_NEXUS_FIREWORKS_USAGE_KEY || "").trim()
+        let key = overrideKey || savedNexusKey || ""
+        if (!key) {
+          key = await resolveNexusKey(
+            process.env,
+            optionNexusKey(),
+            (s) => readOpenCodeConfigNexusKey(process.env, s),
+            (target, s) => readCredential(target, s),
+            signal,
+          ) || ""
+        }
+        if (disposed) return
+        if (!key) {
+          savedNexusKey = undefined
+          nexusIdentity = undefined
+          nexusNoPlan = false
+          setNexusShown(false)
+          setNexusUsage(undefined)
+          setNexusStatus("")
+          return
+        }
+        if (!baseUrl) {
+          setNexusShown(true)
+          setNexusStatus("Nexus gateway URL must use HTTPS")
+          if (!nexusUsage()) setNexusUsage(undefined)
+          return
+        }
+        if (savedNexusKey && savedNexusKey !== key) nexusIdentity = undefined
+        savedNexusKey = key
+        setNexusShown(true)
+
+        const result = await readNexusUsage(key, signal, { baseUrl, identity: nexusIdentity })
+        if (disposed) return
+        if (result.kind === "ready") {
+          nexusIdentity = result.identity
+          nexusNoPlan = false
+          nexusCooldownUntil = 0
+          nexusCooldownKind = ""
+          setNexusUsage(result.usage)
+          setNexusStatus("")
+        } else if (result.kind === "no-plan") {
+          nexusIdentity = undefined
+          nexusNoPlan = true
+          if (nexusUsage()) setNexusStatus("No active Fireworks Nexus plan · showing last reading")
+          else {
+            setNexusUsage(undefined)
+            setNexusStatus("No active Fireworks Nexus plan")
+          }
+        } else if (result.kind === "no-user") {
+          nexusIdentity = undefined
+          nexusNoPlan = true
+          if (nexusUsage()) setNexusStatus("No Nexus user · showing last reading")
+          else {
+            setNexusUsage(undefined)
+            setNexusStatus("No Nexus user identity for this key")
+          }
+        } else {
+          if (nexusUsage()) setNexusStatus("Nexus plan usage unavailable · showing last reading")
+          else {
+            setNexusUsage(undefined)
+            setNexusStatus("Nexus plan usage unavailable")
+          }
+        }
+      } catch (error) {
+        if (disposed) return
+        if (savedNexusKey || optionNexusKey() || (process.env.OPENCODE_NEXUS_FIREWORKS_USAGE_KEY || "").trim()) {
+          setNexusShown(true)
+        }
+        const status = error instanceof NexusHttpError ? error.status : 0
+        if (status === 401) {
+          savedNexusKey = undefined
+          nexusIdentity = undefined
+          nexusNoPlan = true
+          nexusCooldownUntil = Date.now() + NEXUS_NO_PLAN_POLL_MS
+          nexusCooldownKind = "auth"
+          setNexusUsage(undefined)
+          setNexusStatus("Nexus key was rejected")
+        } else if (status === 429) {
+          const retryMs = error instanceof NexusHttpError && error.retryAfterMs ? error.retryAfterMs : NEXUS_POLL_MS
+          nexusCooldownUntil = Date.now() + Math.max(NEXUS_POLL_MS, retryMs) + Math.floor(Math.random() * 10_000)
+          nexusCooldownKind = "rate"
+          setNexusStatus(nexusUsage() ? "Nexus rate-limited · showing last reading" : "Nexus usage rate-limited")
+          if (!nexusUsage()) setNexusUsage(undefined)
+        } else {
+          if (status === 408 || status >= 500 || status === 0) {
+            nexusCooldownUntil = Date.now() + NEXUS_POLL_MS + Math.floor(Math.random() * 10_000)
+            nexusCooldownKind = "transient"
+          }
+          if (nexusUsage()) setNexusStatus("Nexus refresh failed · showing last reading")
+          else {
+            setNexusUsage(undefined)
+            setNexusStatus("Nexus usage unavailable")
+          }
+        }
+      } finally {
+        clearTimeout(deadline)
+        nexusController = undefined
+        nexusInFlight = false
+        if (nexusPending && !disposed) {
+          nexusPending = false
+          nexusSchedule()
+        }
+      }
+    }
+    function nexusSchedule() {
+      if (disposed || nexusScheduled) return
+      const minGap = nexusNoPlan ? NEXUS_NO_PLAN_POLL_MS : NEXUS_POLL_MS
+      const delay = Math.max(EVENT_DELAY_MS, nexusLastRequest + minGap - Date.now())
+      nexusScheduled = setTimeout(() => { nexusScheduled = undefined; void refreshNexus(false) }, delay)
+    }
+
     const stop = context.data.listen(({ details }) => {
       if (details.type === "session.execution.succeeded" || details.type === "session.execution.failed" || details.type === "session.execution.interrupted") {
         schedule()
         vercelSchedule()
+        nexusSchedule()
       }
     })
     const timer = setInterval(() => void refresh(), REFRESH_MS)
     const vercelTimer = setInterval(() => void refreshVercel(), REFRESH_MS)
+    const nexusTimer = setInterval(() => void refreshNexus(false), NEXUS_POLL_MS)
     void refresh()
     void refreshVercel()
+    void refreshNexus(true)
 
     function MeterRow(props: { label: string; meter: Meter }) {
       const left = () => remaining(props.meter)
@@ -158,7 +320,7 @@ export default Plugin.define({
         <text fg={context.theme.text.muted}>  {resetIn(props.meter.resetsAt)}</text>
       </box>
     }
-    function vercelRowColor(row: { left: number | null; limited: boolean }): string {
+    function providerRowColor(row: { left: number | null; limited: boolean }): string {
       return row.limited || (row.left != null && row.left <= 20) ? context.theme.text.feedback.error.base : context.theme.text.base
     }
     function vercelHomeText(snapshot: VercelUsage): string {
@@ -177,25 +339,53 @@ export default Plugin.define({
           { label: "Monthly", key: "monthly" as const },
         ]}>{(item) => <MeterRow label={item.label} meter={value()[item.key]} />}</For>}</Show>
         <Show when={status()}><text fg={context.theme.text.muted}>{status()}</text></Show>
-        <Show when={vercelShown()}>
+        <Show when={vercelShown() || nexusShown()}>
           <box marginTop={1}>
             <text fg={context.theme.text.base}><b>Other providers</b></text>
-            <Show when={vercelUsage()} fallback={<text fg={context.theme.text.muted}>{vercelStatus() ? "Vercel: " + vercelStatus() : ""}</text>}>
-              {(value) => {
-                const summary = () => vercelSummary(value(), Date.now())
-                return (
-                  <box>
-                    <text fg={context.theme.text.base}><b>Vercel</b> {summary().plan}</text>
-                    <For each={summary().rows}>{(row) => (
-                      <box marginBottom={1}>
-                        <text fg={vercelRowColor(row)}>{circle(row.left ?? 0)} {row.label}  {row.left != null ? row.left.toFixed(0) + "% left" : row.amount}</text>
-                        <text fg={context.theme.text.muted}>  {row.reset}{row.usedPct != null ? "  " + row.usedPct + "% used" : ""}{row.left != null ? "  " + row.amount : ""}</text>
+            <Show when={vercelShown()}>
+              <Show when={vercelUsage()} fallback={<text fg={context.theme.text.muted}>{vercelStatus() ? "Vercel: " + vercelStatus() : ""}</text>}>
+                {(value) => {
+                  const summary = () => vercelSummary(value(), Date.now())
+                  return (
+                    <box>
+                      <text fg={context.theme.text.base}><b>Vercel</b> {summary().plan}</text>
+                      <For each={summary().rows}>{(row) => (
+                        <box marginBottom={1}>
+                          <text fg={providerRowColor(row)}>{circle(row.left ?? 0)} {row.label}  {row.left != null ? row.left.toFixed(0) + "% left" : row.amount}</text>
+                          <text fg={context.theme.text.muted}>  {row.reset}{row.usedPct != null ? "  " + row.usedPct + "% used" : ""}{row.left != null ? "  " + row.amount : ""}</text>
+                        </box>
+                      )}</For>
+                      <Show when={vercelStatus()}><text fg={context.theme.text.muted}>{vercelStatus()}</text></Show>
+                    </box>
+                  )
+                }}
+              </Show>
+            </Show>
+            <Show when={nexusShown()}>
+              <box marginTop={vercelShown() ? 1 : 0}>
+                <text fg={context.theme.text.base}><b>Nexus Fireworks</b>{nexusUsage() ? " " + nexusUsage()!.plan : ""}</text>
+                <Show when={nexusUsage()} fallback={<text fg={context.theme.text.muted}>{nexusStatus() ? "Nexus: " + nexusStatus() : "Loading Nexus usage…"}</text>}>
+                  {(value) => {
+                    const summary = () => nexusSummary(value(), Date.now())
+                    return (
+                      <box>
+                        <For each={summary().rows}>{(row) => (
+                          <box marginBottom={1}>
+                            <text fg={providerRowColor(row)}>{circle(row.left ?? 0)} {row.label}  {row.left != null ? row.left.toFixed(0) + "% left" : row.amount}</text>
+                            <text fg={context.theme.text.muted}>  {row.reset}{row.usedPct != null ? "  " + row.usedPct + "% used" : ""}{row.limited ? "  Limit reached" : ""}</text>
+                          </box>
+                        )}</For>
+                        <Show when={summary().creditNotice}>
+                          {(notice) => <box marginBottom={1}><text fg={notice().tone === "status-danger" ? context.theme.text.feedback.error.base : context.theme.text.base}>{notice().text}</text></box>}
+                        </Show>
+                        <Show when={nexusStatus()}>
+                          <text fg={context.theme.text.muted}>{nexusStatus()}</text>
+                        </Show>
                       </box>
-                    )}</For>
-                    <Show when={vercelStatus()}><text fg={context.theme.text.muted}>{vercelStatus()}</text></Show>
-                  </box>
-                )
-              }}
+                    )
+                  }}
+                </Show>
+              </box>
             </Show>
           </box>
         </Show>
@@ -213,16 +403,32 @@ export default Plugin.define({
         <Show when={vercelShown() && !vercelUsage() && vercelStatus()}>
           <text fg={context.theme.text.muted}>Vercel: {vercelStatus()}</text>
         </Show>
+        <Show when={nexusShown() ? nexusUsage() : undefined}>
+          {(value) => {
+            const summary = () => nexusSummary(value(), Date.now())
+            const item = summary().binding
+            const text = item && item.left != null
+              ? `Nexus  ${circle(item.left)} ${item.left.toFixed(0)}% ${item.short}${nexusStatus() ? " · stale" : ""}`
+              : `Nexus  ${value().plan}`
+            return <text fg={context.theme.text.muted}>{text}</text>
+          }}
+        </Show>
+        <Show when={nexusShown() && !nexusUsage() && nexusStatus()}>
+          <text fg={context.theme.text.muted}>Nexus: {nexusStatus()}</text>
+        </Show>
       </box>,
     })
     return () => {
       disposed = true
       controller?.abort()
       vercelController?.abort()
+      nexusController?.abort()
       clearInterval(timer)
       clearInterval(vercelTimer)
+      clearInterval(nexusTimer)
       if (scheduled) clearTimeout(scheduled)
       if (vercelScheduled) clearTimeout(vercelScheduled)
+      if (nexusScheduled) clearTimeout(nexusScheduled)
       stop()
       unregister()
       unregisterHome()

@@ -1,6 +1,7 @@
 "use strict";
 
 const V = require("./vercel-usage");
+const N = require("./nexus-usage");
 
 // Pure helpers shared by the Rune desktop plugin and its tests.
 // No host APIs are used here.
@@ -126,4 +127,5 @@ module.exports = {
   parseVercelCredits: V.parseVercelCredits,
   formatUsd: V.formatUsd,
   vercelSummary: V.vercelSummary,
+  nexus: N,
 };

@@ -8,6 +8,11 @@ const REFRESH_MS = 30_000;
 const EVENT_DELAY_MS = 2_000;
 const MIN_REQUEST_GAP_MS = 10_000;
 const REQUEST_TIMEOUT_S = 15;
+const NEXUS_POLL_MS = 60_000; // Matches Nexus CLI's 60s CREDIT_STANDING_TTL_MS.
+const NEXUS_NO_PLAN_POLL_MS = 5 * 60_000; // Matches Nexus CLI's 5-minute no-plan TTL.
+const NEXUS_MANUAL_GAP_MS = 10_000; // Floor between explicit manual refreshes.
+const NEXUS_TIMEOUT_S = 5; // Matches Nexus CLI's background fetch timeout.
+const NEXUS_MAX_BODY_CHARS = 256 * 1024;
 
 module.exports = plugin.defineWindow((ctx) => {
   const svc = (name) => {
@@ -26,6 +31,7 @@ module.exports = plugin.defineWindow((ctx) => {
   const Http = svc("Http");
   const Process = svc("Process");
   const App = svc("App");
+  const System = svc("System");
 
   const changed = ctx.CreateSignal();
   let usage = null;
@@ -53,6 +59,25 @@ module.exports = plugin.defineWindow((ctx) => {
   let vercelPending = false;
   let vercelScheduled = null;
   let vercelPollTimer = null;
+
+  // Nexus Fireworks (Fireworks Nexus plan) has its own polling, identity and failure state.
+  let nexusUsage = null;
+  let nexusPhase = "loading"; // loading | ready | no-credential | no-plan | no-user | offline | error
+  let nexusStale = false;
+  let nexusStatusText = "";
+  let nexusLastUpdated = 0;
+  let nexusLastRequest = 0;
+  let nexusKeyCache = "";
+  let nexusBaseUrlCache = "";
+  let nexusIdentityCache = null;
+  let nexusIdentityKey = "";
+  let nexusCooldownUntil = 0;
+  let nexusCooldownKind = ""; // rate | auth | transient
+  let nexusNoPlan = false;
+  let nexusInFlight = false;
+  let nexusPending = false;
+  let nexusScheduled = null;
+  let nexusPollTimer = null;
 
   function warn(where, err) {
     try {
@@ -453,6 +478,414 @@ module.exports = plugin.defineWindow((ctx) => {
     });
   }
 
+  function commitNexus(next) {
+    if (disposed) return;
+    if (next.usage !== undefined) nexusUsage = next.usage;
+    nexusPhase = next.phase;
+    nexusStale = !!next.stale;
+    nexusStatusText = next.statusText || "";
+    if (next.lastUpdated !== undefined) nexusLastUpdated = next.lastUpdated;
+    if (next.noPlan !== undefined) nexusNoPlan = !!next.noPlan;
+    try {
+      changed.Fire();
+    } catch (e) {}
+  }
+
+  function optionNexusKey() {
+    try {
+      if (ctx && ctx.options && typeof ctx.options.nexusFireworksApiKey === "string") {
+        const value = ctx.options.nexusFireworksApiKey.trim();
+        if (value) return value;
+      }
+    } catch (e) {}
+    try {
+      if (App && typeof App.PluginOptions === "function") {
+        const options = App.PluginOptions();
+        if (options && typeof options.nexusFireworksApiKey === "string") {
+          const value = options.nexusFireworksApiKey.trim();
+          if (value) return value;
+        }
+      }
+    } catch (e) {}
+    return "";
+  }
+
+  async function processNexusEnvValues() {
+    const names = ["OPENCODE_NEXUS_FIREWORKS_USAGE_KEY", "FIREWORKS_API_KEY", "NEXUS_GATEWAY_URL"];
+    const values = {};
+    if (hasDirectEnv()) {
+      try {
+        for (const name of names) {
+          const v = process.env[name];
+          if (typeof v === "string" && v.trim()) values[name] = v.trim();
+        }
+        if (typeof process.env.HOME === "string" && process.env.HOME.trim()) values.HOME = process.env.HOME.trim();
+      } catch (e) {}
+      return values;
+    }
+    if (!Process || typeof Process.RunAsync !== "function") return values;
+    const platform = hostPlatform();
+    try {
+      if (platform === "windows") {
+        const allNames = names.concat(["USERPROFILE"]);
+        const script = allNames.map((name) => "set " + name).join(" & ") + " & exit /b 0";
+        const output = await Process.RunAsync({ program: "cmd.exe", args: ["/d", "/s", "/c", script], timeout: REQUEST_TIMEOUT_S });
+        if (!output || output.ok !== true || typeof output.stdout !== "string") return values;
+        for (const line of output.stdout.replace(/\r/g, "").split("\n")) {
+          const split = line.indexOf("=");
+          if (split <= 0) continue;
+          const name = line.slice(0, split).trim();
+          const value = line.slice(split + 1).trim();
+          if (allNames.includes(name) && value && value !== "%" + name + "%") values[name] = value;
+        }
+        return values;
+      }
+      if (platform !== "macos" && platform !== "linux") return values;
+      const script = 'printf "%s\\n%s\\n%s\\n%s\\n" "${OPENCODE_NEXUS_FIREWORKS_USAGE_KEY:-}" "${FIREWORKS_API_KEY:-}" "${NEXUS_GATEWAY_URL:-}" "${HOME:-}"';
+      const output = await Process.RunAsync({ program: "/bin/sh", args: ["-c", script], timeout: REQUEST_TIMEOUT_S });
+      if (!output || output.ok !== true || typeof output.stdout !== "string") return values;
+      const lines = output.stdout.replace(/\r/g, "").split("\n");
+      const keys = names.concat(["HOME"]);
+      for (let i = 0; i < keys.length; i++) {
+        const value = (lines[i] || "").trim();
+        if (value) values[keys[i]] = value;
+      }
+    } catch (e) {}
+    return values;
+  }
+
+  async function runCliWithArgs(extraArgs, timeout) {
+    if (!Process || typeof Process.RunAsync !== "function") return null;
+    try {
+      let cli = null;
+      if (App && typeof App.CliCommand === "function") cli = App.CliCommand();
+      const fallback = hostPlatform() === "windows" ? "opencode.cmd" : "opencode";
+      const program = cli && cli.program ? cli.program : fallback;
+      const args = (cli && Array.isArray(cli.args) ? cli.args : []).concat(extraArgs);
+      return await Process.RunAsync({ program, args, timeout });
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function readConfigNexusKeySpec(homeDir) {
+    const paths = [];
+    const debugOut = await runCliWithArgs(["debug", "config"], 10);
+    if (debugOut && debugOut.ok === true && typeof debugOut.stdout === "string") {
+      try {
+        const list = JSON.parse(debugOut.stdout);
+        if (Array.isArray(list)) {
+          for (const item of list) {
+            if (item && item.type === "document" && typeof item.path === "string" && item.path.trim()) {
+              paths.push(item.path.trim());
+            }
+          }
+        }
+      } catch (e) {}
+    }
+    const cleanHome = String(homeDir || "").replace(/[\\/]+$/, "");
+    if (!paths.length && cleanHome) {
+      paths.push(cleanHome + "/.config/opencode/opencode.json", cleanHome + "/.config/opencode/opencode.jsonc");
+    }
+    const unique = Array.from(new Set(paths)).slice(0, 8);
+    const platform = hostPlatform();
+    const texts = await Promise.all(unique.map(async (p) => {
+      try {
+        let res = null;
+        if (platform === "windows") {
+          res = await Process.RunAsync({
+            program: "powershell.exe",
+            args: ["-NoProfile", "-Command", "Get-Content -Raw -LiteralPath $args[0]", p],
+            timeout: REQUEST_TIMEOUT_S,
+          });
+        } else {
+          res = await Process.RunAsync({ program: "cat", args: [p], timeout: REQUEST_TIMEOUT_S });
+        }
+        if (res && res.ok === true && typeof res.stdout === "string") return res.stdout;
+      } catch (e) {}
+      return null;
+    }));
+    const docs = [];
+    for (const text of texts) {
+      if (!text || text.length > 16 * 1024 * 1024) continue;
+      try {
+        docs.push(JSON.parse(L.nexus.stripJsonComments(text)));
+      } catch (e) {}
+    }
+    if (!docs.length) return null;
+    return L.nexus.findNexusKeySpec(L.nexus.mergeOpencodeConfigs(docs));
+  }
+
+  async function readNexusAuthExportKey() {
+    const targets = ["nexus-fireworks", "fireworks-ai", "fireworks"];
+    for (const target of targets) {
+      if (disposed) return "";
+      const output = await runCliWithArgs(["auth", "export", target], REQUEST_TIMEOUT_S);
+      const key = parseExportedCredential(output);
+      if (key) return key;
+    }
+    return "";
+  }
+
+  async function readNexusKey() {
+    const envValues = await processNexusEnvValues();
+    const envForGateway = hasDirectEnv()
+      ? process.env
+      : { NEXUS_GATEWAY_URL: envValues.NEXUS_GATEWAY_URL || "" };
+    const baseUrl = L.nexus.nexusGatewayBase(envForGateway);
+    if (!baseUrl) return { key: "", baseUrl: "", insecureGateway: true };
+
+    if (nexusKeyCache && nexusBaseUrlCache) return { key: nexusKeyCache, baseUrl: nexusBaseUrlCache };
+
+    let key = optionNexusKey();
+    if (!key) key = envValues.OPENCODE_NEXUS_FIREWORKS_USAGE_KEY || "";
+    if (!key) {
+      const spec = await readConfigNexusKeySpec(envValues.HOME || envValues.USERPROFILE || "");
+      if (spec) {
+        if (spec.kind === "literal") key = spec.key;
+        else if (spec.kind === "env") {
+          const fromEnv = hasDirectEnv() ? process.env[spec.envName] : envValues[spec.envName];
+          if (typeof fromEnv === "string" && fromEnv.trim()) key = fromEnv.trim();
+        }
+      }
+    }
+    if (!key) key = envValues.FIREWORKS_API_KEY || "";
+    if (!key) key = await readNexusAuthExportKey();
+
+    const trimmed = typeof key === "string" ? key.trim() : "";
+    if (trimmed) {
+      nexusKeyCache = trimmed;
+      nexusBaseUrlCache = baseUrl;
+    }
+    return { key: trimmed, baseUrl };
+  }
+
+  async function nexusGetJson(url, key) {
+    const res = await Http.FetchAsync({
+      url,
+      method: "GET",
+      headers: { Authorization: "Bearer " + key, Accept: "application/json" },
+      timeout: NEXUS_TIMEOUT_S,
+    });
+    if (!res || !res.ok) {
+      const status = res && typeof res.status === "number" ? res.status : 0;
+      const err = new Error("Nexus HTTP " + status);
+      err.status = status;
+      const retryHeader = L.nexus.headerValue(res && res.headers, "retry-after");
+      err.retryAfterMs = L.nexus.parseRetryAfterMs(retryHeader);
+      throw err;
+    }
+    let raw = res.json;
+    if (raw === undefined) {
+      const text = typeof res.text === "string" ? res.text : "";
+      if (text.length > NEXUS_MAX_BODY_CHARS) throw new Error("Nexus response body too large");
+      if (text.trim()) {
+        try { raw = JSON.parse(text); } catch (e) { throw new Error("Invalid Nexus JSON response"); }
+      }
+    }
+    return { headers: res.headers || {}, body: raw === undefined ? {} : raw };
+  }
+
+  async function resolveNexusIdentityGui(key, baseUrl) {
+    const verify = await nexusGetJson(baseUrl + "/verifyApiKey", key);
+    const accountHeader = L.nexus.headerValue(verify.headers, "x-fireworks-account-id").replace(/^accounts\//, "").trim();
+    const email = L.nexus.headerValue(verify.headers, "x-fireworks-developer-email");
+    if (!L.nexus.isValidIdSegment(accountHeader) || !email) return null;
+
+    const query = "filter=" + encodeURIComponent('email="' + email + '"') + "&pageSize=2";
+    const usersRes = await nexusGetJson(
+      baseUrl + "/v1/accounts/" + encodeURIComponent(accountHeader) + "/users?" + query,
+      key,
+    );
+    const users = usersRes.body && typeof usersRes.body === "object" && Array.isArray(usersRes.body.users)
+      ? usersRes.body.users
+      : [];
+    const names = [];
+    for (const u of users) {
+      const parsed = L.nexus.parseUserResourceName(u && u.name);
+      if (parsed && !names.includes(parsed.userName)) names.push(parsed.userName);
+    }
+    if (names.length !== 1) return null;
+    const identity = L.nexus.parseUserResourceName(names[0]);
+    if (!identity || !L.nexus.isValidIdSegment(identity.accountId) || !L.nexus.isValidIdSegment(identity.userId)) return null;
+    return identity;
+  }
+
+  async function refreshNexus(force) {
+    if (disposed) return;
+    if (nexusInFlight) {
+      nexusPending = true;
+      return;
+    }
+    const now = Date.now();
+    if (now < nexusCooldownUntil && !(force && nexusCooldownKind !== "rate")) return;
+    const minGap = force ? NEXUS_MANUAL_GAP_MS : (nexusNoPlan ? NEXUS_NO_PLAN_POLL_MS : NEXUS_POLL_MS);
+    if (now - nexusLastRequest < minGap) return;
+    if (!Http || typeof Http.FetchAsync !== "function") {
+      commitNexus({ usage: nexusUsage, phase: nexusUsage ? "ready" : "error", stale: !!nexusUsage, statusText: nexusUsage ? "Refresh failed · showing last reading" : "HTTP service unavailable", noPlan: false });
+      return;
+    }
+    if (Server && typeof Server.IsLive === "function" && !Server.IsLive()) {
+      commitNexus({ usage: nexusUsage, phase: "offline", stale: false, statusText: "Usage is unavailable on this offline window", noPlan: false });
+      return;
+    }
+
+    nexusInFlight = true;
+    nexusLastRequest = now;
+    try {
+      const cred = await readNexusKey();
+      if (disposed) return;
+      if (cred.insecureGateway) {
+        commitNexus({ usage: null, phase: "error", stale: false, statusText: "Nexus gateway URL must use HTTPS", noPlan: false });
+        return;
+      }
+      const key = cred.key;
+      const baseUrl = cred.baseUrl || L.nexus.NEXUS_DEFAULT_BASE_URL;
+      if (!key) {
+        nexusIdentityCache = null;
+        nexusIdentityKey = "";
+        commitNexus({ usage: null, phase: "no-credential", stale: false, statusText: "", lastUpdated: 0, noPlan: false });
+        return;
+      }
+
+      let identity = nexusIdentityCache && nexusIdentityKey === key ? nexusIdentityCache : null;
+      if (!identity) {
+        identity = await resolveNexusIdentityGui(key, baseUrl);
+        if (disposed) return;
+        if (!identity) {
+          commitNexus({ usage: null, phase: "no-user", stale: false, statusText: "No Nexus user identity for this key", lastUpdated: 0, noPlan: true });
+          return;
+        }
+        nexusIdentityCache = identity;
+        nexusIdentityKey = key;
+      }
+
+      const acct = encodeURIComponent(identity.accountId);
+      const user = encodeURIComponent(identity.userId);
+      const wrap = (p) => p.then((v) => ({ ok: true, v }), (e) => ({ ok: false, e }));
+      const results = await Promise.all([
+        wrap(nexusGetJson(baseUrl + "/v1/accounts/" + acct + "/users/" + user + "/nexusPlanUsage", key)),
+        wrap(nexusGetJson(baseUrl + "/v1/accounts/" + acct, key)),
+        wrap(nexusGetJson(baseUrl + "/v1/accounts/" + acct + "/nexusPlans", key)),
+      ]);
+      if (disposed) return;
+
+      const usageR = results[0];
+      const accountR = results[1];
+      const plansR = results[2];
+      if (!usageR.ok) {
+        const err = usageR.e;
+        const status = err && typeof err.status === "number" ? err.status : 0;
+        if (status === 401) {
+          nexusKeyCache = "";
+          nexusBaseUrlCache = "";
+          nexusIdentityCache = null;
+          nexusIdentityKey = "";
+          nexusCooldownUntil = Date.now() + NEXUS_NO_PLAN_POLL_MS;
+          nexusCooldownKind = "auth";
+          commitNexus({ usage: null, phase: "error", stale: false, statusText: "Nexus key was rejected", noPlan: true });
+          return;
+        }
+        if (L.nexus.isNexusDefiniteRefusal(status)) {
+          nexusIdentityCache = null;
+          commitNexus({ usage: null, phase: "no-plan", stale: false, statusText: "No active Fireworks Nexus plan", lastUpdated: 0, noPlan: true });
+          return;
+        }
+        throw err;
+      }
+
+      const interpreted = L.nexus.interpretNexusBodies(
+        usageR.v.body,
+        accountR.ok ? accountR.v.body : null,
+        plansR.ok ? plansR.v.body : null,
+      );
+      if (interpreted.kind === "invalid") throw new Error("Invalid Nexus usage response");
+      if (interpreted.kind === "unavailable") {
+        if (nexusUsage) commitNexus({ usage: nexusUsage, phase: "ready", stale: true, statusText: "Refresh failed · showing last reading", noPlan: false });
+        else commitNexus({ usage: null, phase: "error", stale: false, statusText: "Nexus plan usage unavailable", noPlan: false });
+        return;
+      }
+
+      nexusCooldownUntil = 0;
+      nexusCooldownKind = "";
+      commitNexus({
+        usage: interpreted.usage,
+        phase: "ready",
+        stale: false,
+        statusText: "",
+        lastUpdated: Date.now(),
+        noPlan: false,
+      });
+    } catch (e) {
+      if (disposed) return;
+      const status = e && typeof e.status === "number" ? e.status : 0;
+      if (status === 401) {
+        nexusKeyCache = "";
+        nexusBaseUrlCache = "";
+        nexusIdentityCache = null;
+        nexusIdentityKey = "";
+        nexusCooldownUntil = Date.now() + NEXUS_NO_PLAN_POLL_MS;
+        nexusCooldownKind = "auth";
+        commitNexus({ usage: null, phase: "error", stale: false, statusText: "Nexus key was rejected", noPlan: true });
+        return;
+      }
+      if (status === 429) {
+        const retryMs = e && typeof e.retryAfterMs === "number" ? e.retryAfterMs : 60_000;
+        nexusCooldownUntil = Date.now() + Math.max(60_000, retryMs) + Math.floor(Math.random() * 10_000);
+        nexusCooldownKind = "rate";
+      } else if (status === 408 || status >= 500 || status === 0) {
+        nexusCooldownUntil = Date.now() + 60_000 + Math.floor(Math.random() * 10_000);
+        nexusCooldownKind = "transient";
+      }
+      if (nexusUsage) {
+        commitNexus({
+          usage: nexusUsage,
+          phase: "ready",
+          stale: true,
+          statusText: status === 429 ? "Rate-limited · showing last reading" : "Refresh failed · showing last reading",
+          noPlan: false,
+        });
+      } else {
+        commitNexus({
+          usage: null,
+          phase: "error",
+          stale: false,
+          statusText: status === 429 ? "Nexus usage rate-limited" : "Nexus usage unavailable",
+          noPlan: false,
+        });
+      }
+    } finally {
+      nexusInFlight = false;
+      if (nexusPending && !disposed) {
+        nexusPending = false;
+        scheduleNexus();
+      }
+    }
+  }
+
+  function scheduleNexus() {
+    if (disposed || nexusScheduled != null) return;
+    const minGap = nexusNoPlan ? NEXUS_NO_PLAN_POLL_MS : NEXUS_POLL_MS;
+    const delay = Math.max(EVENT_DELAY_MS, nexusLastRequest + minGap - Date.now());
+    nexusScheduled = later(delay / 1000, () => {
+      nexusScheduled = null;
+      if (!disposed) spawn(() => refreshNexus(false));
+    });
+  }
+
+  function pollNexus() {
+    if (disposed) return;
+    nexusPollTimer = later(NEXUS_POLL_MS / 1000, () => {
+      nexusPollTimer = null;
+      if (disposed) return;
+      try {
+        changed.Fire();
+      } catch (e) {}
+      spawn(() => refreshNexus(false));
+      pollNexus();
+    });
+  }
+
   function schedule() {
     if (disposed || scheduled != null) return;
     const delay = Math.max(EVENT_DELAY_MS, lastRequest + MIN_REQUEST_GAP_MS - Date.now());
@@ -480,12 +913,12 @@ module.exports = plugin.defineWindow((ctx) => {
     if (Server && typeof Server.OnEvent === "function") {
       for (const prefix of ["session.execution.", "session.idle"]) {
         const signal = Server.OnEvent(prefix, { allServers: true });
-        if (signal && typeof signal.Connect === "function") signal.Connect(() => { schedule(); scheduleVercel(); });
+        if (signal && typeof signal.Connect === "function") signal.Connect(() => { schedule(); scheduleVercel(); scheduleNexus(); });
       }
     }
     if (Server && Server.Connected && typeof Server.Connected.Connect === "function") {
       Server.Connected.Connect((connected) => {
-        if (connected) { schedule(); scheduleVercel(); }
+        if (connected) { schedule(); scheduleVercel(); scheduleNexus(); }
       });
     }
   } catch (e) {
@@ -504,7 +937,14 @@ module.exports = plugin.defineWindow((ctx) => {
         vercelScheduled = null;
         cancelLater(vercelPollTimer);
         vercelPollTimer = null;
+        cancelLater(nexusScheduled);
+        nexusScheduled = null;
+        cancelLater(nexusPollTimer);
+        nexusPollTimer = null;
         vercelKeyCache = "";
+        nexusKeyCache = "";
+        nexusBaseUrlCache = "";
+        nexusIdentityCache = null;
         publish(null);
       });
     }
@@ -527,6 +967,16 @@ module.exports = plugin.defineWindow((ctx) => {
     } catch (e) {}
     spawn(() => refresh(true));
     spawn(() => refreshVercel());
+    spawn(() => refreshNexus(true));
+  }
+
+  function openExternalUrl(url) {
+    try {
+      if (System && typeof System.OpenExternal === "function") { System.OpenExternal(url); return; }
+    } catch (e) {}
+    try {
+      if (App && typeof App.OpenExternal === "function") App.OpenExternal(url);
+    } catch (e) {}
   }
 
   const summary = () => {
@@ -635,75 +1085,151 @@ module.exports = plugin.defineWindow((ctx) => {
     return null;
   }
 
-  function renderVercelSection() {
-    if (vercelPhase === "no-credential" || vercelPhase === "loading") return null;
-    const summary = vercelUsage ? L.vercelSummary(vercelUsage, Date.now()) : null;
-    if (!summary) {
-      if (!vercelStatusText) return null;
-      const icon = vercelPhase === "offline" ? "server" : vercelPhase === "no-pass" ? "info" : "warning";
-      const iconColor = vercelPhase === "offline" || vercelPhase === "no-pass" ? "text-weaker" : "status-warning";
-      return ui.col({ key: "gou.other", w: "full", gap: 8 }, [
-        ui.text("Other providers", { key: "gou.other.title", size: 12, color: "text-weak", weight: "medium" }),
-        ui.frame(
-          { key: "gou.other.state", direction: "col", w: "full", pad: 12, gap: 8, radius: 12, fill: "surface-1", border: "border-weak", borderWidth: 1 },
-          [
-            ui.row({ key: "gou.other.state.row", gap: 8, align: "center", w: "full" }, [
-              ui.icon(icon, { key: "gou.other.state.icon", size: 14, color: iconColor }),
-              ui.text(vercelStatusText, { key: "gou.other.state.text", size: 11.5, color: "text-weak", wrap: true, grow: 1, lineHeight: 16 }),
-            ]),
-          ],
-        ),
-      ]);
-    }
+  function providerStateCard(keyPrefix, title, phase, statusText) {
+    const icon = phase === "offline" ? "server" : phase === "no-plan" || phase === "no-pass" ? "info" : "warning";
+    const iconProps = { key: keyPrefix + ".state.icon", size: 14 };
+    if (phase === "offline" || phase === "no-plan" || phase === "no-pass") iconProps.color = "text-weaker";
+    else iconProps.tone = "warning";
+    return ui.frame(
+      { key: keyPrefix + ".state", direction: "col", w: "full", pad: 12, gap: 8, radius: 12, fill: "surface-1", border: "border-weak", borderWidth: 1 },
+      [
+        ui.text(title, { key: keyPrefix + ".name", size: 13, weight: "semibold", color: "text-strong", noWrap: true }),
+        ui.row({ key: keyPrefix + ".state.row", gap: 8, align: "center", w: "full" }, [
+          ui.icon(icon, iconProps),
+          ui.text(statusText, { key: keyPrefix + ".state.text", size: 11.5, color: "text-weak", wrap: true, grow: 1, lineHeight: 16 }),
+        ]),
+      ],
+    );
+  }
 
-    const badge = vercelBadge();
+  function providerSummaryCard(opts) {
+    const summary = opts.summary;
+    const keyPrefix = opts.keyPrefix;
     const binding = summary.binding;
-    const headerBlock = ui.col({ key: "gou.vercel.head", w: "full", pad: 12, gap: 8 }, [
-      ui.row({ key: "gou.vercel.head.row", gap: 8, align: "center", w: "full" }, [
-        ui.text("Vercel", { key: "gou.vercel.name", size: 13, weight: "semibold", color: "text-strong", grow: 1, noWrap: true }),
-        ui.badge({ key: "gou.vercel.plan", text: summary.plan, variant: "neutral" }),
-        badgeNode("gou.vercel.badge", badge),
-        ui.text(binding.left != null ? binding.left + "% left" : binding.amount, {
-          key: "gou.vercel.binding",
+    const headChildren = [
+      ui.row({ key: keyPrefix + ".head.row", gap: 8, align: "center", w: "full" }, [
+        ui.text(opts.title, { key: keyPrefix + ".name", size: 13, weight: "semibold", color: "text-strong", grow: 1, noWrap: true }),
+        summary.plan ? ui.badge({ key: keyPrefix + ".plan", text: summary.plan, variant: "neutral" }) : null,
+        badgeNode(keyPrefix + ".badge", opts.badge),
+        binding && binding.left != null ? ui.text(binding.left + "% left", {
+          key: keyPrefix + ".binding",
           size: 12.5,
           weight: "semibold",
           color: binding.tone,
           tabular: true,
           mono: true,
           noWrap: true,
-        }),
+        }) : null,
       ].filter(Boolean)),
-    ].filter(Boolean));
+    ].filter(Boolean);
+    if (opts.statusText) {
+      headChildren.push(ui.text(opts.statusText, { key: keyPrefix + ".status", size: 11, color: "text-weaker", wrap: true, lineHeight: 15 }));
+    }
+    if (summary.creditNotice && summary.creditNotice.text) {
+      headChildren.push(
+        ui.row({ key: keyPrefix + ".credit.row", gap: 6, align: "center", w: "full" }, [
+          ui.icon(summary.creditNotice.tone === "status-danger" ? "warning" : "info", { key: keyPrefix + ".credit.icon", size: 12, tone: toneName(summary.creditNotice.tone) }),
+          ui.text(summary.creditNotice.text, { key: keyPrefix + ".credit.text", size: 11, color: summary.creditNotice.tone === "status-danger" ? "status-danger" : "text-weak", wrap: true, grow: 1, lineHeight: 15 }),
+        ]),
+      );
+    }
+    const headerBlock = ui.col({ key: keyPrefix + ".head", w: "full", pad: 12, gap: 8 }, headChildren);
 
-    const rowChildren = [headerBlock, ui.divider({ key: "gou.vercel.div", color: "border-weak" })];
+    const rowChildren = [headerBlock, ui.divider({ key: keyPrefix + ".div", color: "border-weak" })];
     summary.rows.forEach((item, index) => {
-      if (index > 0) rowChildren.push(ui.divider({ key: "gou.vercel.row.div." + item.key, color: "border-weak" }));
+      if (index > 0) rowChildren.push(ui.divider({ key: keyPrefix + ".row.div." + item.key, color: "border-weak" }));
       rowChildren.push(
-        ui.col({ key: "gou.vercel.row." + item.key, w: "full", pad: 12, gap: 8 }, [
-          ui.row({ key: "gou.vercel.row." + item.key + ".top", gap: 8, align: "center", w: "full" }, [
-            ui.box({ key: "gou.vercel.row." + item.key + ".dot", w: 8, h: 8, radius: 4, fill: item.tone }),
-            ui.text(item.label, { key: "gou.vercel.row." + item.key + ".label", size: 13, weight: "medium", color: "text-base", grow: 1, noWrap: true }),
-            item.limited ? ui.badge({ key: "gou.vercel.row." + item.key + ".limited", text: "Exhausted", variant: "danger" }) : null,
-            item.left != null ? ui.text(item.left + "% left", { key: "gou.vercel.row." + item.key + ".left", size: 12.5, weight: "semibold", color: item.tone, tabular: true, mono: true, noWrap: true }) : null,
+        ui.col({ key: keyPrefix + ".row." + item.key, w: "full", pad: 12, gap: 8 }, [
+          ui.row({ key: keyPrefix + ".row." + item.key + ".top", gap: 8, align: "center", w: "full" }, [
+            ui.box({ key: keyPrefix + ".row." + item.key + ".dot", w: 8, h: 8, radius: 4, fill: item.tone }),
+            ui.text(item.label, { key: keyPrefix + ".row." + item.key + ".label", size: 13, weight: "medium", color: "text-base", grow: 1, noWrap: true }),
+            item.limited ? ui.badge({ key: keyPrefix + ".row." + item.key + ".limited", text: opts.limitedBadgeText || "Exhausted", variant: "danger" }) : null,
+            item.left != null ? ui.text(item.left + "% left", { key: keyPrefix + ".row." + item.key + ".left", size: 12.5, weight: "semibold", color: item.tone, tabular: true, mono: true, noWrap: true }) : null,
           ].filter(Boolean)),
           item.left != null
-            ? ui.progressBar({ key: "gou.vercel.row." + item.key + ".bar", value: item.left, max: 100, tone: toneName(item.tone), height: 4, label: item.help })
+            ? ui.progressBar({ key: keyPrefix + ".row." + item.key + ".bar", value: item.left, max: 100, tone: toneName(item.tone), height: 4, label: item.help })
             : null,
-          ui.row({ key: "gou.vercel.row." + item.key + ".bottom", gap: 8, align: "center", w: "full" }, [
-            ui.text(item.reset, { key: "gou.vercel.row." + item.key + ".reset", size: 11, color: "text-weaker", grow: 1, noWrap: true }),
-            item.usedPct != null ? ui.text(item.usedPct + "% used", { key: "gou.vercel.row." + item.key + ".used", size: 11, color: "text-weaker", tabular: true, noWrap: true }) : null,
-            ui.text(item.amount, { key: "gou.vercel.row." + item.key + ".amount", size: 11, color: "text-weaker", tabular: true, mono: true, noWrap: true }),
+          ui.row({ key: keyPrefix + ".row." + item.key + ".bottom", gap: 8, align: "center", w: "full" }, [
+            ui.text(item.reset, { key: keyPrefix + ".row." + item.key + ".reset", size: 11, color: "text-weaker", grow: 1, noWrap: true }),
+            item.usedPct != null ? ui.text(item.usedPct + "% used", { key: keyPrefix + ".row." + item.key + ".used", size: 11, color: "text-weaker", tabular: true, noWrap: true }) : null,
+            item.amount ? ui.text(item.amount, { key: keyPrefix + ".row." + item.key + ".amount", size: 11, color: "text-weaker", tabular: true, mono: true, noWrap: true }) : null,
           ].filter(Boolean)),
         ].filter(Boolean)),
       );
     });
 
+    if (opts.footerNote || opts.footerButtonLabel) {
+      const footChildren = [];
+      if (opts.footerNote) {
+        footChildren.push(ui.text(opts.footerNote, { key: keyPrefix + ".foot.note", size: 10.5, color: "text-weaker", wrap: true, lineHeight: 14 }));
+      }
+      if (opts.footerButtonLabel) {
+        footChildren.push(
+          ui.row({ key: keyPrefix + ".foot.btnrow", w: "full" }, [
+            ui.button({
+              key: keyPrefix + ".home.btn",
+              text: opts.footerButtonLabel,
+              size: "small",
+              variant: "ghost",
+              help: "Open Nexus Home in your browser",
+              onPress: opts.onFooterButton,
+            }),
+          ]),
+        );
+      }
+      rowChildren.push(ui.divider({ key: keyPrefix + ".foot.div", color: "border-weak" }));
+      rowChildren.push(ui.col({ key: keyPrefix + ".foot", w: "full", pad: 10, gap: 6 }, footChildren));
+    }
+
+    return ui.frame(
+      { key: keyPrefix + ".card", direction: "col", w: "full", gap: 0, radius: 12, fill: "surface-1", border: "border-weak", borderWidth: 1, clip: true },
+      rowChildren,
+    );
+  }
+
+  function vercelProviderNode() {
+    if (vercelPhase === "no-credential" || vercelPhase === "loading") return null;
+    const summary = vercelUsage ? L.vercelSummary(vercelUsage, Date.now()) : null;
+    if (!summary) {
+      if (!vercelStatusText) return null;
+      return providerStateCard("gou.vercel", "Vercel", vercelPhase, vercelStatusText);
+    }
+    return providerSummaryCard({
+      keyPrefix: "gou.vercel",
+      title: "Vercel",
+      summary,
+      badge: vercelBadge(),
+      statusText: vercelStatusText,
+      limitedBadgeText: "Exhausted",
+    });
+  }
+
+  function nexusProviderNode() {
+    if (nexusPhase === "no-credential" || nexusPhase === "loading") return null;
+    const summary = nexusUsage ? L.nexus.nexusSummary(nexusUsage, Date.now()) : null;
+    if (!summary) {
+      if (!nexusStatusText) return null;
+      return providerStateCard("gou.nexus", "Nexus Fireworks", nexusPhase, nexusStatusText);
+    }
+    return providerSummaryCard({
+      keyPrefix: "gou.nexus",
+      title: "Nexus Fireworks",
+      summary,
+      badge: nexusStale ? { text: "Stale", variant: "warning" } : null,
+      statusText: nexusStatusText,
+      limitedBadgeText: "Limit reached",
+      footerNote: "Fireworks models · usage can lag a few minutes",
+      footerButtonLabel: "Open Nexus Home",
+      onFooterButton: () => openExternalUrl(L.nexus.NEXUS_HOME_URL),
+    });
+  }
+
+  function renderOtherProvidersSection() {
+    const cards = [vercelProviderNode(), nexusProviderNode()].filter(Boolean);
+    if (!cards.length) return null;
     return ui.col({ key: "gou.other", w: "full", gap: 8 }, [
       ui.text("Other providers", { key: "gou.other.title", size: 12, color: "text-weak", weight: "medium" }),
-      ui.frame(
-        { key: "gou.vercel.card", direction: "col", w: "full", gap: 0, radius: 12, fill: "surface-1", border: "border-weak", borderWidth: 1, clip: true },
-        rowChildren,
-      ),
+      ui.col({ key: "gou.other.cards", w: "full", gap: 12 }, cards),
     ]);
   }
 
@@ -749,7 +1275,7 @@ module.exports = plugin.defineWindow((ctx) => {
   function renderBreakdown() {
     const badge = statusBadge();
     const items = summary();
-    const other = renderVercelSection();
+    const other = renderOtherProvidersSection();
 
     if (!items.length) {
       const children = [
@@ -901,8 +1427,8 @@ module.exports = plugin.defineWindow((ctx) => {
       ctx.AddCommand({
         id: "refresh",
         title: "Go usage: Refresh",
-        description: "Refresh the OpenCode Go allowance meters",
-        keywords: "go usage refresh allowance limits",
+        description: "Refresh OpenCode Go and provider usage meters",
+        keywords: "go usage refresh allowance limits vercel nexus fireworks",
         section: "general",
         run: triggerRefresh,
       });
@@ -923,4 +1449,6 @@ module.exports = plugin.defineWindow((ctx) => {
   spawn(() => refresh(true));
   pollVercel();
   spawn(() => refreshVercel());
+  pollNexus();
+  spawn(() => refreshNexus(true));
 });

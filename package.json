@@ -8,7 +8,7 @@
     "./gui-experimental": "./gui/plugin.toml"
   },
   "files": ["src", "gui"],
-  "scripts": { "test": "bun test", "typecheck": "tsc --noEmit" },
+  "scripts": { "test": "bun test", "typecheck": "tsc --noEmit", "build:shared": "bun scripts/build-shared.ts" },
   "dependencies": { "@opencode/plugin": "2.2.7" },
   "peerDependencies": { "@opentui/core": ">=0.8.4", "@opentui/solid": ">=0.8.4", "solid-js": ">=1.9.0" },
   "devDependencies": { "typescript": "^5.9.3", "@types/bun": "latest" }
